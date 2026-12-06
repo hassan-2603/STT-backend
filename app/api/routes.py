@@ -101,6 +101,10 @@ async def zebu_login(
         )
 
     await source_manager.on_zebu_connected(db=db)
+    cfg = await get_or_create_scanner_config(db)
+    if session is not None and not cfg.kill_switch_active:
+        mode_res = await order_manager.set_trading_mode(db, "LIVE")
+        await ws_manager.broadcast("trading_mode", mode_res)
     status = await get_broker_status(db, ws_connected=zebu_broker.ws_client.is_connected)
     await ws_manager.broadcast("broker_status", status.model_dump(mode="json"))
     return status
@@ -112,6 +116,8 @@ async def zebu_disconnect(db: AsyncSession = Depends(get_db)) -> BrokerStatusRes
     zebu_broker.set_session(None)
     await zebu_broker.auth.disconnect(db)
     await source_manager.on_zebu_disconnected()
+    mode_res = await order_manager.set_trading_mode(db, "PAPER")
+    await ws_manager.broadcast("trading_mode", mode_res)
     status = await get_broker_status(db, ws_connected=False)
     await ws_manager.broadcast("broker_status", status.model_dump(mode="json"))
     return status
