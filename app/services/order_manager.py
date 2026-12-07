@@ -74,6 +74,194 @@ class OrderManager:
         self.broker = broker
         self.order_client = order_client or ZebuOrderClient(settings=self.settings)
         self.rate_limiter = rate_limiter or SebiOrderRateLimiter(self.settings.max_orders_per_second)
+        # Tracks active auto-target exits keyed by entry broker order ID
+        self._live_targets: dict[str, dict[str, Any]] = {}
+        # Remembers the last requested target % per trading symbol for Closed Today display
+        self._target_pct_by_tsym: dict[str, float] = {}
+        self._watcher_task: Optional[asyncio.Task[None]] = None
+        self._watcher_running: bool = False
+
+    async def start_target_watcher(self) -> None:
+        if self._watcher_running:
+            return
+        self._watcher_running = True
+        self._watcher_task = asyncio.create_task(self._target_watcher_loop(), name="order-target-watcher")
+        logger.info("Started strict auto-target exit watcher (5%% / 25%% / 40%%)")
+
+    async def stop_target_watcher(self) -> None:
+        self._watcher_running = False
+        if self._watcher_task is not None:
+            self._watcher_task.cancel()
+            try:
+                await self._watcher_task
+            except asyncio.CancelledError:
+                pass
+            self._watcher_task = None
+
+    async def _place_live_target_sell(
+        self,
+        *,
+        session: Any,
+        entry_order_id: str,
+        exch: str,
+        tsym: str,
+        prd: str,
+        qty: int,
+        lot_size: int,
+        tick_size: float,
+        entry_price: float,
+        target_pct: float,
+    ) -> Optional[dict[str, Any]]:
+        if entry_price <= 0 or target_pct <= 0 or qty <= 0:
+            return None
+        target_price = round_to_tick(entry_price * (1.0 + target_pct / 100.0), tick_size)
+        if target_price <= entry_price:
+            target_price = round_to_tick(entry_price + tick_size, tick_size)
+        try:
+            t_res = await self.order_client.place_order(
+                session=session,
+                exchange=exch,
+                tsym=tsym,
+                trantype="S",
+                prd=prd,
+                prctyp="LMT",
+                qty=qty,
+                lot_size=lot_size,
+                prc=target_price,
+                tick_size=tick_size,
+                ret="DAY",
+                remarks=f"Target_{int(round(target_pct))}pct",
+            )
+            logger.info(
+                "Auto-target SELL LMT placed for %s: entry=%.2f target=+%.0f%% (%.2f) ok=%s ord=%s status=%s",
+                tsym,
+                entry_price,
+                target_pct,
+                target_price,
+                t_res.ok,
+                t_res.norenordno,
+                t_res.status,
+            )
+            return {
+                "entry_order_id": entry_order_id,
+                "target_order_id": t_res.norenordno,
+                "exch": exch,
+                "tsym": tsym,
+                "prd": prd,
+                "qty": qty,
+                "lot_size": lot_size,
+                "tick_size": tick_size,
+                "entry_price": entry_price,
+                "target_pct": target_pct,
+                "target_price": target_price,
+                "state": "TARGET_PLACED" if t_res.ok else "TARGET_FAILED",
+                "error": t_res.rejreason or t_res.emsg,
+            }
+        except Exception as exc:
+            logger.exception("Auto-target SELL LMT failed for %s: %s", tsym, exc)
+            return None
+
+    async def _cancel_live_targets_for_symbol(
+        self,
+        *,
+        session: Any,
+        exch: str,
+        tsym: str,
+        prd: str,
+    ) -> None:
+        to_remove: list[str] = []
+        for entry_id, info in list(self._live_targets.items()):
+            if info.get("exch") == exch.upper() and info.get("tsym") == tsym and info.get("prd") == prd.upper():
+                t_ord = info.get("target_order_id")
+                if t_ord and info.get("state") == "TARGET_PLACED":
+                    try:
+                        await self.order_client.cancel_order(session=session, norenordno=str(t_ord))
+                    except Exception as exc:
+                        logger.debug("Cancel pending target order %s skipped: %s", t_ord, exc)
+                to_remove.append(entry_id)
+        for eid in to_remove:
+            self._live_targets.pop(eid, None)
+
+    async def _target_watcher_loop(self) -> None:
+        from app.database.session import get_session_factory
+        from app.websocket.manager import ws_manager
+
+        while self._watcher_running:
+            try:
+                await asyncio.sleep(1.0)
+                async with get_session_factory()() as db:
+                    # 1. Live waiting entries -> place target SELL LMT as soon as entry fills
+                    waiting_entries = [
+                        (eid, info)
+                        for eid, info in list(self._live_targets.items())
+                        if info.get("state") == "WAITING_ENTRY"
+                    ]
+                    if waiting_entries:
+                        session = await self.broker.auth.get_active_session(db)
+                        if session is not None:
+                            for eid, info in waiting_entries:
+                                try:
+                                    hist = await self.order_client.get_single_order_history(
+                                        session=session,
+                                        norenordno=eid,
+                                    )
+                                    if not hist:
+                                        continue
+                                    latest = hist[0]
+                                    st = str(latest.get("status") or "").upper()
+                                    if st == "COMPLETE":
+                                        avg_px = float(latest.get("avgprc") or 0.0) or float(info.get("entry_price") or 0.0)
+                                        fill_qty = int(float(latest.get("fillshares") or 0)) or int(info["qty"])
+                                        placed = await self._place_live_target_sell(
+                                            session=session,
+                                            entry_order_id=eid,
+                                            exch=str(info["exch"]),
+                                            tsym=str(info["tsym"]),
+                                            prd=str(info["prd"]),
+                                            qty=fill_qty,
+                                            lot_size=int(info["lot_size"]),
+                                            tick_size=float(info["tick_size"]),
+                                            entry_price=avg_px,
+                                            target_pct=float(info["target_pct"]),
+                                        )
+                                        if placed is not None:
+                                            self._live_targets[eid] = placed
+                                            await ws_manager.broadcast("order_update", placed)
+                                    elif st in ("REJECTED", "CANCELED", "CANCELLED"):
+                                        self._live_targets.pop(eid, None)
+                                except Exception as exc:
+                                    logger.debug("Live target watcher check failed for %s: %s", eid, exc)
+
+                    # 2. Paper open positions -> strictly auto-close when live LTP >= target_price
+                    open_res = await db.execute(
+                        select(PositionRecord).where(
+                            PositionRecord.mode == "PAPER",
+                            PositionRecord.is_open.is_(True),
+                        )
+                    )
+                    closed_any = False
+                    for pos in open_res.scalars().all():
+                        if pos.target_pct <= 0 or pos.entry_price <= 0:
+                            continue
+                        q = self.broker.quote_cache.get_by_token(pos.instrument_token)
+                        ltp = q.ltp if (q and q.ltp is not None and q.ltp > 0) else None
+                        if ltp is None:
+                            continue
+                        target_px = round_to_tick(pos.entry_price * (1.0 + pos.target_pct / 100.0))
+                        if ltp >= target_px:
+                            pos.exit_price = ltp
+                            pos.realized_pnl = round((ltp - pos.entry_price) * pos.quantity, 2)
+                            pos.close_reason = f"Target +{int(round(pos.target_pct))}% hit"
+                            pos.is_open = False
+                            pos.closed_at = datetime.now(timezone.utc)
+                            closed_any = True
+                    if closed_any:
+                        await db.commit()
+                        await ws_manager.broadcast("position_update", {"auto_target_closed": True})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Target watcher tick error: %s", exc)
 
     async def _audit(
         self,
@@ -314,6 +502,46 @@ class OrderManager:
                 logger.exception("Local audit persistence failed after Zebu PlaceOrder: %s", db_exc)
                 await db.rollback()
 
+            target_info: Optional[dict[str, Any]] = None
+            if res.ok and res.norenordno and trantype == "B" and target_pct > 0:
+                self._target_pct_by_tsym[resolved_tsym] = float(target_pct)
+                if res.status == "COMPLETE":
+                    entry_px = res.avgprc or (price if price > 0 else 0.0)
+                    if entry_px <= 0:
+                        q_now = self.broker.quote_cache.get_by_token(instrument_token)
+                        if q_now and q_now.ltp and q_now.ltp > 0:
+                            entry_px = q_now.ltp
+                    target_info = await self._place_live_target_sell(
+                        session=session,
+                        entry_order_id=res.norenordno,
+                        exch=resolved_exch,
+                        tsym=resolved_tsym,
+                        prd=prd,
+                        qty=res.fillshares or qty,
+                        lot_size=resolved_lot,
+                        tick_size=tick_size,
+                        entry_price=entry_px,
+                        target_pct=float(target_pct),
+                    )
+                    if target_info is not None:
+                        self._live_targets[res.norenordno] = target_info
+                else:
+                    # Entry order is OPEN/PENDING (e.g. Limit Buy); watcher will place target SELL LMT on fill
+                    self._live_targets[res.norenordno] = {
+                        "entry_order_id": res.norenordno,
+                        "target_order_id": None,
+                        "exch": resolved_exch,
+                        "tsym": resolved_tsym,
+                        "prd": prd,
+                        "qty": qty,
+                        "lot_size": resolved_lot,
+                        "tick_size": tick_size,
+                        "entry_price": price if price > 0 else 0.0,
+                        "target_pct": float(target_pct),
+                        "target_price": round_to_tick(price * (1.0 + target_pct / 100.0), tick_size) if price > 0 else 0.0,
+                        "state": "WAITING_ENTRY",
+                    }
+
             return {
                 "ok": res.ok,
                 "mode": "LIVE",
@@ -325,6 +553,9 @@ class OrderManager:
                 "side": trantype,
                 "quantity": qty,
                 "avg_fill_price": res.avgprc,
+                "target_pct": target_pct if trantype == "B" else None,
+                "target_price": target_info.get("target_price") if target_info else None,
+                "target_order_id": target_info.get("target_order_id") if target_info else None,
                 "rejreason": res.rejreason,
                 "emsg": res.emsg,
             }
@@ -573,13 +804,76 @@ class OrderManager:
         if mode == "LIVE":
             session = await self.broker.auth.get_active_session(db)
             if session is None:
-                return {"mode": "LIVE", "positions": [], "open_pnl": 0.0, "booked_pnl": 0.0}
+                return {
+                    "mode": "LIVE",
+                    "positions": [],
+                    "closed_positions": [],
+                    "open_pnl": 0.0,
+                    "booked_pnl": 0.0,
+                }
             live_pos = await self.order_client.get_positions(session=session)
-            open_pnl = sum(float(p.get("urmtom") or 0.0) for p in live_pos)
+            # Attach active auto-target metadata to matching open positions & derive closed_positions
+            active_by_sym: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for info in self._live_targets.values():
+                key = (str(info.get("exch")), str(info.get("tsym")), str(info.get("prd")))
+                active_by_sym[key] = info
+
+            closed_live: list[dict[str, Any]] = []
+            for idx_pos, p in enumerate(live_pos):
+                exch = str(p.get("exch") or "")
+                tsym = str(p.get("tsym") or "")
+                prd = str(p.get("prd") or "M")
+                netqty = int(p.get("netqty") or 0)
+                t_info = active_by_sym.get((exch, tsym, prd))
+                if netqty != 0:
+                    if t_info:
+                        p["target_pct"] = t_info.get("target_pct")
+                        p["target_price"] = t_info.get("target_price")
+                        p["target_order_id"] = t_info.get("target_order_id")
+                else:
+                    # Position is flat today -> include in Closed today with exact % closed at
+                    buy_avg = float(p.get("daybuyavgprc") or p.get("netavgprc") or 0.0)
+                    sell_avg = float(p.get("daysellavgprc") or 0.0)
+                    rpnl = float(p.get("rpnl") or 0.0)
+                    if int(p.get("daysellqty") or 0) > 0 or rpnl != 0.0:
+                        close_pct: Optional[float] = None
+                        if buy_avg > 0 and sell_avg > 0:
+                            close_pct = round(((sell_avg - buy_avg) / buy_avg) * 100.0, 2)
+                        tgt = self._target_pct_by_tsym.get(tsym)
+                        if tgt is not None and close_pct is not None and close_pct >= (tgt - 0.35):
+                            reason = f"Target +{int(round(tgt))}% hit"
+                        else:
+                            reason = "Closed"
+                        closed_live.append(
+                            {
+                                "id": idx_pos + 1,
+                                "mode": "LIVE",
+                                "trading_symbol": tsym,
+                                "exchange": exch,
+                                "close_reason": reason,
+                                "entry_price": round(buy_avg, 2) if buy_avg > 0 else None,
+                                "exit_price": round(sell_avg, 2) if sell_avg > 0 else None,
+                                "close_pct": close_pct,
+                                "realized_pnl": round(rpnl, 2),
+                                "closed_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
+                    # Clean up completed target tracker once position is flat
+                    for eid, info in list(self._live_targets.items()):
+                        if (
+                            info.get("exch") == exch
+                            and info.get("tsym") == tsym
+                            and info.get("prd") == prd
+                            and info.get("state") == "TARGET_PLACED"
+                        ):
+                            self._live_targets.pop(eid, None)
+
+            open_pnl = sum(float(p.get("urmtom") or 0.0) for p in live_pos if int(p.get("netqty") or 0) != 0)
             booked_pnl = sum(float(p.get("rpnl") or 0.0) for p in live_pos)
             return {
                 "mode": "LIVE",
                 "positions": live_pos,
+                "closed_positions": closed_live,
                 "open_pnl": round(open_pnl, 2),
                 "booked_pnl": round(booked_pnl, 2),
             }
@@ -656,6 +950,13 @@ class OrderManager:
                 raise BrokerNotConnectedError("Zebu MYNT session is not active.")
             if not exchange or not tsym or not netqty:
                 raise AppError("exchange, tsym, and netqty are required for live square-off.", status_code=422)
+            # Cancel any pending auto-target SELL LIMIT order before squaring off manually
+            await self._cancel_live_targets_for_symbol(
+                session=session,
+                exch=exchange,
+                tsym=tsym,
+                prd=prd,
+            )
             res = await self.order_client.square_off_position(
                 session=session,
                 exchange=exchange,
@@ -729,6 +1030,15 @@ class OrderManager:
             session = await self.broker.auth.get_active_session(db)
             if session is None:
                 raise BrokerNotConnectedError("Zebu MYNT session is not active.")
+            # Cancel all pending auto-target orders before squaring off all positions
+            for eid, info in list(self._live_targets.items()):
+                t_ord = info.get("target_order_id")
+                if t_ord and info.get("state") == "TARGET_PLACED":
+                    try:
+                        await self.order_client.cancel_order(session=session, norenordno=str(t_ord))
+                    except Exception:
+                        pass
+                self._live_targets.pop(eid, None)
             results = await self.order_client.square_off_all(session=session)
             await self._audit(
                 db,

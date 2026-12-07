@@ -536,6 +536,9 @@ async def get_market_snapshot(db: AsyncSession = Depends(get_db)) -> MarketSnaps
     for cpos in closed_pos_res.scalars().all():
         rpnl = float(cpos.realized_pnl or 0.0)
         total_booked_pnl += rpnl
+        c_pct: Optional[float] = None
+        if cpos.entry_price and cpos.entry_price > 0 and cpos.exit_price is not None:
+            c_pct = round(((cpos.exit_price - cpos.entry_price) / cpos.entry_price) * 100.0, 2)
         closed_pos_snapshots.append(
             ClosedPositionSnapshot(
                 id=cpos.id,
@@ -546,6 +549,9 @@ async def get_market_snapshot(db: AsyncSession = Depends(get_db)) -> MarketSnaps
                 option_type=cpos.option_type,  # type: ignore[arg-type]
                 close_reason=cpos.close_reason or "Closed",
                 realized_pnl=round(rpnl, 2),
+                entry_price=cpos.entry_price,
+                exit_price=cpos.exit_price,
+                close_pct=c_pct,
                 closed_at=cpos.closed_at or datetime.now(timezone.utc),
             )
         )

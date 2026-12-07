@@ -14,6 +14,7 @@ from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.core.logging import setup_logging
 from app.database.session import dispose_db, get_session_factory, init_db
+from app.services.order_manager import order_manager
 from app.services.scheduler import pre_market_scheduler
 
 logger = logging.getLogger(__name__)
@@ -48,8 +49,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             logger.exception("Failed to restore Zebu MYNT session on startup")
         await source_manager.start(zebu_connected=restored_connected)
+        await order_manager.start_target_watcher()
     yield
     logger.info("Shutting down Option Premium Scanner backend")
+    await order_manager.stop_target_watcher()
     await source_manager.stop()
     await pre_market_scheduler.stop()
     await zebu_broker.ws_client.stop()

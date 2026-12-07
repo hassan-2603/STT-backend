@@ -123,6 +123,9 @@ class ClosedPositionSnapshot(BaseModel):
     option_type: OptionType
     close_reason: str
     realized_pnl: float
+    entry_price: Optional[float] = None
+    exit_price: Optional[float] = None
+    close_pct: Optional[float] = None
     closed_at: datetime
 
 
