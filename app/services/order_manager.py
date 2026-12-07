@@ -131,6 +131,14 @@ class OrderManager:
             if rec is not None:
                 return (rec.exchange, rec.trading_symbol, rec.lot_size, rec.tick_size)
 
+            # Fallback: format canonical Zebu/NorenOMS option tsym (e.g. NIFTY22DEC26C26450)
+            # instead of sending a spaced display label like "NIFTY 26450 CE" which Zebu rejects with HTTP 400.
+            if " " in trading_symbol:
+                cp = "C" if option_type.upper() == "CE" else "P"
+                exp_part = expiry_date.strftime("%d%b%y").upper()
+                strike_int = int(round(float(strike)))
+                trading_symbol = f"{underlying.upper()}{exp_part}{cp}{strike_int}"
+
         resolved_exch = exchange.upper() if exchange else ("BFO" if (underlying or "").upper() == "SENSEX" else "NFO")
         resolved_lot = lot_size or CANONICAL_LOT_SIZES.get((underlying or "").upper(), 1)
         return (resolved_exch, trading_symbol, max(1, resolved_lot), 0.05)

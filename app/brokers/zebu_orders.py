@@ -85,7 +85,23 @@ class ZebuOrderClient:
                 proxy = self._proxy_url()
                 async with httpx.AsyncClient(timeout=15.0, proxy=proxy) as client:
                     res = await client.post(url, content=body, headers=headers)
-            res.raise_for_status()
+            if res.status_code >= 400:
+                # NorenOMS returns HTTP 400 with JSON {"stat": "Not_Ok", "emsg": "..."}
+                # for business/validation rejections — return that JSON so the real reason is surfaced.
+                try:
+                    err_json = res.json()
+                    if isinstance(err_json, (dict, list)):
+                        logger.warning("Zebu %s returned HTTP %s: %s", endpoint, res.status_code, err_json)
+                        return err_json
+                except ValueError:
+                    pass
+                detail = res.text.strip()[:300]
+                logger.error("Zebu %s HTTP %s: %s", endpoint, res.status_code, detail)
+                raise AppError(
+                    f"Zebu {endpoint} rejected (HTTP {res.status_code}): {detail or res.reason_phrase}",
+                    status_code=502,
+                    code="zebu_order_http_error",
+                )
             return res.json()
         except httpx.HTTPError as exc:
             logger.error("Zebu %s HTTP error: %s", endpoint, exc)
