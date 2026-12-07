@@ -273,44 +273,51 @@ class OrderManager:
                 ret=retention,
             )
 
-            order_rec = OrderRecord(
-                idempotency_key=idem_key,
-                mode="LIVE",
-                broker_order_id=res.norenordno,
-                exchange=resolved_exch,
-                instrument_token=instrument_token,
-                trading_symbol=resolved_tsym,
-                side=trantype,
-                order_type=prctyp,
-                lots=lots,
-                lot_size=resolved_lot,
-                quantity=qty,
-                filled_quantity=res.fillshares,
-                avg_fill_price=res.avgprc,
-                status=res.status,
-                rejection_reason=res.rejreason,
-                raw_response=json.dumps(res.raw, default=str),
-            )
-            db.add(order_rec)
-            await db.commit()
-            await db.refresh(order_rec)
+            order_rec_id: Optional[str] = None
+            try:
+                order_rec = OrderRecord(
+                    idempotency_key=idem_key,
+                    mode="LIVE",
+                    broker_order_id=res.norenordno,
+                    exchange=resolved_exch,
+                    instrument_token=instrument_token,
+                    trading_symbol=resolved_tsym,
+                    side=trantype,
+                    order_type=prctyp,
+                    lots=lots,
+                    lot_size=resolved_lot,
+                    quantity=qty,
+                    filled_quantity=res.fillshares,
+                    avg_fill_price=res.avgprc,
+                    status=res.status,
+                    rejection_reason=res.rejreason,
+                    raw_response=json.dumps(res.raw, default=str),
+                )
+                db.add(order_rec)
+                await db.commit()
+                await db.refresh(order_rec)
+                order_rec_id = str(order_rec.id)
 
-            await self._audit(
-                db,
-                mode="LIVE",
-                action="PLACE_ORDER",
-                request_payload=req_snapshot,
-                response_payload=res.raw,
-                broker_order_id=res.norenordno,
-                trading_symbol=resolved_tsym,
-                status=res.status,
-                error_message=res.rejreason or res.emsg,
-            )
+                await self._audit(
+                    db,
+                    mode="LIVE",
+                    action="PLACE_ORDER",
+                    request_payload=req_snapshot,
+                    response_payload=res.raw,
+                    broker_order_id=res.norenordno,
+                    trading_symbol=resolved_tsym,
+                    status=res.status,
+                    error_message=res.rejreason or res.emsg,
+                )
+            except Exception as db_exc:
+                # Never lose or fail the broker's response if local SQLite audit write hits contention
+                logger.exception("Local audit persistence failed after Zebu PlaceOrder: %s", db_exc)
+                await db.rollback()
 
             return {
                 "ok": res.ok,
                 "mode": "LIVE",
-                "order_id": res.norenordno or str(order_rec.id),
+                "order_id": res.norenordno or order_rec_id or idem_key,
                 "norenordno": res.norenordno,
                 "status": res.status,
                 "trading_symbol": resolved_tsym,

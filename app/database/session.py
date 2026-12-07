@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
@@ -14,10 +15,12 @@ def get_engine() -> AsyncEngine:
     if _engine is None:
         settings = get_settings()
         settings.ensure_data_dir()
+        connect_args = {"timeout": 30} if settings.database_url.startswith("sqlite") else {}
         _engine = create_async_engine(
             settings.database_url,
             echo=False,
             future=True,
+            connect_args=connect_args,
         )
     return _engine
 
@@ -39,6 +42,9 @@ async def init_db() -> None:
 
     engine = get_engine()
     async with engine.begin() as conn:
+        if str(engine.url).startswith("sqlite"):
+            await conn.execute(text("PRAGMA journal_mode=WAL"))
+            await conn.execute(text("PRAGMA busy_timeout=15000"))
         await conn.run_sync(Base.metadata.create_all)
 
 

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date, datetime, timezone
 from typing import Optional
 
@@ -8,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.brokers.source_manager import CANONICAL_ZEBU_INDEX_TOKENS, source_manager
 from app.brokers.zebu_broker import zebu_broker
 from app.core.config import get_settings
-from app.database.session import get_db
+from app.database.session import get_db, get_session_factory
 from app.models.db_models import InstrumentRecord, PositionRecord
 from app.models.schemas import (
     BrokerStatusResponse,
@@ -145,7 +146,14 @@ async def sync_instruments(
 ) -> dict[str, int]:
     count = await zebu_broker.instruments.sync_masters(db, force=force)
     if await zebu_broker.is_connected():
-        await source_manager.hydrate_and_subscribe_zebu(db)
+        async def _bg_hydrate() -> None:
+            try:
+                async with get_session_factory()() as bg_db:
+                    await source_manager.hydrate_and_subscribe_zebu(bg_db)
+            except Exception:
+                logger.exception("Background Zebu hydration failed after instrument sync")
+
+        asyncio.create_task(_bg_hydrate(), name="zebu-bg-hydrate")
     return {"synced": count}
 
 

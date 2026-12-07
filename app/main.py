@@ -13,7 +13,7 @@ from app.brokers.zebu_broker import zebu_broker
 from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.core.logging import setup_logging
-from app.database.session import dispose_db, init_db
+from app.database.session import dispose_db, get_session_factory, init_db
 from app.services.scheduler import pre_market_scheduler
 
 logger = logging.getLogger(__name__)
@@ -27,7 +27,27 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await init_db()
     await pre_market_scheduler.start()
     if not os.environ.get("PYTEST_CURRENT_TEST"):
-        await source_manager.start(zebu_connected=await zebu_broker.is_connected())
+        restored_connected = False
+        try:
+            async with get_session_factory()() as db:
+                session = await zebu_broker.auth.get_active_session(db)
+                if session is not None:
+                    zebu_broker.set_session(session)
+                    restored_connected = True
+
+                    async def _on_zebu_tick(_quote: dict) -> None:
+                        source_manager.mark_zebu_quote_received()
+
+                    await zebu_broker.ws_client.start(
+                        user_id=session.user_id,
+                        account_id=session.account_id,
+                        susertoken=session.susertoken,
+                        on_tick=_on_zebu_tick,
+                    )
+                    logger.info("Restored persisted Zebu MYNT session on startup")
+        except Exception:
+            logger.exception("Failed to restore Zebu MYNT session on startup")
+        await source_manager.start(zebu_connected=restored_connected)
     yield
     logger.info("Shutting down Option Premium Scanner backend")
     await source_manager.stop()
@@ -57,6 +77,14 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": exc.code, "message": exc.message},
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"error": "internal_server_error", "message": str(exc) or "Internal server error"},
         )
 
     app.include_router(api_router)
