@@ -219,7 +219,19 @@ class ZebuAuthService:
             else:
                 async with httpx.AsyncClient(timeout=15.0) as client:
                     res = await client.post(url, content=body, headers=headers)
-            res.raise_for_status()
+            if res.status_code >= 400:
+                try:
+                    err_json = res.json()
+                    if isinstance(err_json, dict):
+                        logger.warning("Zebu QuickAuth returned HTTP %s: %s", res.status_code, err_json)
+                        return dict(err_json)
+                except ValueError:
+                    pass
+                detail = res.text.strip()[:300]
+                logger.error("Zebu QuickAuth HTTP %s: %s", res.status_code, detail)
+                raise BrokerAuthError(
+                    f"Zebu MYNT auth rejected (HTTP {res.status_code}): {detail or res.reason_phrase}"
+                )
             return dict(res.json())
         except httpx.HTTPError as exc:
             logger.error("Zebu QuickAuth HTTP error: %s", exc)
