@@ -613,6 +613,32 @@ async def get_chart_history(
     if "|" in instrument_token:
         parts = instrument_token.split("|", 1)
         exchange, token = parts[0].upper(), parts[1]
+        # Resolve synthetic public token (e.g. NIFTY_2026-12-22_26100_CE) to real numeric Zebu token
+        if "_" in token and not token.isdigit():
+            tok_parts = token.split("_")
+            if len(tok_parts) == 4:
+                try:
+                    u_sym = tok_parts[0].upper()
+                    exp_dt = date.fromisoformat(tok_parts[1])
+                    strike_val = float(tok_parts[2])
+                    opt_t = tok_parts[3].upper()
+                    inst_res = await db.execute(
+                        select(InstrumentRecord)
+                        .where(
+                            InstrumentRecord.underlying == u_sym,
+                            InstrumentRecord.expiry_date == exp_dt,
+                            InstrumentRecord.strike == strike_val,
+                            InstrumentRecord.option_type == opt_t,
+                        )
+                        .limit(1)
+                    )
+                    inst = inst_res.scalar_one_or_none()
+                    if inst is not None:
+                        exchange = inst.exchange
+                        token = inst.token
+                        label = inst.trading_symbol
+                except (ValueError, TypeError):
+                    pass
     else:
         inst_res = await db.execute(
             select(InstrumentRecord).where(InstrumentRecord.token == instrument_token).limit(1)
@@ -638,6 +664,8 @@ async def get_chart_history(
         interval=interval,
         forming_candle=forming,
     )
+    if not points:
+        points = await source_manager.public_adapter.fetch_public_chart_5m(instrument_token)
     return ChartHistoryResponse(
         instrument_token=f"{exchange}|{token}",
         label=label,
