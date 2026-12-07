@@ -126,6 +126,8 @@ class PublicExchangeAdapter(BrokerAdapter):
         self._nse_identifiers: dict[str, str] = {}
         self._candles_5m: dict[str, list[ChartPoint]] = {}
         self._nse_chart_cache: dict[str, tuple[float, list[ChartPoint]]] = {}
+        self._nse_chart_failed_at: dict[str, float] = {}
+        self._nse_chart_inflight: dict[str, asyncio.Task[list[ChartPoint]]] = {}
         self._index_prev_close: dict[str, float] = {}
         self._prev_close_loaded = False
         self._active_expiry_index: int = 0
@@ -213,11 +215,88 @@ class PublicExchangeAdapter(BrokerAdapter):
             for b, bar in sorted(buckets.items(), key=lambda x: x[0])
         ]
 
+    async def _fetch_nse_chart_once(self, key: str, identifier: str) -> list[ChartPoint]:
+        now_mono = asyncio.get_running_loop().time()
+        try:
+            client = await self._get_nse_client()
+            if not self._nse_cookies_ready:
+                await self._bootstrap_nse_cookies(client)
+            url = f"{NSE_CHART_API}?index={identifier}"
+            status, data = await asyncio.wait_for(
+                self._request_nse_json(client, url),
+                timeout=4.0,
+            )
+            if status in (401, 403):
+                await asyncio.wait_for(self._bootstrap_nse_cookies(client, force=True), timeout=4.0)
+                status, data = await asyncio.wait_for(
+                    self._request_nse_json(client, url),
+                    timeout=4.0,
+                )
+            raw_pts = data.get("grapthData") if isinstance(data, dict) else None
+            if status == 200 and isinstance(raw_pts, list) and raw_pts:
+                ticks: list[tuple[datetime, float]] = []
+                for pt in raw_pts:
+                    if not isinstance(pt, list) or len(pt) < 2:
+                        continue
+                    ms = _parse_num(pt[0])
+                    px = _parse_num(pt[1])
+                    if ms is None or px is None or px <= 0:
+                        continue
+                    # NSE chart-databyindex encodes IST wall-clock time as UTC epoch ms
+                    ts_utc = datetime.fromtimestamp((ms / 1000.0) - 19800.0, tz=timezone.utc)
+                    ticks.append((ts_utc, px))
+                nse_candles = self.aggregate_ticks_to_5m_candles(ticks)
+                if nse_candles:
+                    self._nse_chart_cache[key] = (asyncio.get_running_loop().time(), list(nse_candles))
+                    self._nse_chart_failed_at.pop(key, None)
+                    return nse_candles
+            self._nse_chart_failed_at[key] = now_mono
+        except Exception as exc:
+            self._nse_chart_failed_at[key] = now_mono
+            logger.debug("NSE chart-databyindex fetch failed for %s: %s", key, exc)
+        finally:
+            self._nse_chart_inflight.pop(key, None)
+        return []
+
+    def _ensure_nse_chart_task(self, key: str, identifier: str) -> asyncio.Task[list[ChartPoint]]:
+        existing = self._nse_chart_inflight.get(key)
+        if existing is not None and not existing.done():
+            return existing
+        task = asyncio.create_task(
+            self._fetch_nse_chart_once(key, identifier),
+            name=f"nse-chart-{key}",
+        )
+        self._nse_chart_inflight[key] = task
+        return task
+
+    @staticmethod
+    def _merge_local_candle(
+        nse_candles: list[ChartPoint],
+        local_candles: list[ChartPoint],
+    ) -> list[ChartPoint]:
+        if not local_candles:
+            return nse_candles
+        merged = list(nse_candles)
+        last_local = local_candles[-1]
+        if last_local.ts == merged[-1].ts:
+            prev = merged[-1]
+            merged[-1] = ChartPoint(
+                ts=prev.ts,
+                ltp=last_local.ltp,
+                open=prev.open,
+                high=max(prev.high or prev.ltp, last_local.high or last_local.ltp),
+                low=min(prev.low or prev.ltp, last_local.low or last_local.ltp),
+                close=last_local.ltp,
+            )
+        elif last_local.ts > merged[-1].ts:
+            merged.append(last_local)
+        return merged
+
     async def fetch_public_chart_5m(self, instrument_token: str) -> list[ChartPoint]:
         """
         Return real 5-minute OHLC candlesticks for an option or index token.
-        Uses NSE's chart-databyindex intraday ticks when an NSE identifier is known,
-        merged with locally accumulated 5m candles from polling.
+        Uses stale-while-revalidate caching and a tight wait budget so chart
+        loads never stall waiting on slow NSE chart-databyindex responses.
         """
         key = instrument_token.strip().upper()
         local_candles = list(self._candles_5m.get(key, []))
@@ -226,55 +305,24 @@ class PublicExchangeAdapter(BrokerAdapter):
         if identifier and self._external_http_client is None:
             now_mono = asyncio.get_running_loop().time()
             cached_entry = self._nse_chart_cache.get(key)
-            nse_candles: list[ChartPoint] = []
-            if cached_entry is not None and (now_mono - cached_entry[0]) < 60.0:
-                nse_candles = list(cached_entry[1])
-            else:
-                try:
-                    client = await self._get_nse_client()
-                    if not self._nse_cookies_ready:
-                        await self._bootstrap_nse_cookies(client)
-                    url = f"{NSE_CHART_API}?index={identifier}"
-                    status, data = await self._request_nse_json(client, url)
-                    if status in (401, 403):
-                        await self._bootstrap_nse_cookies(client, force=True)
-                        status, data = await self._request_nse_json(client, url)
-                    raw_pts = data.get("grapthData") if isinstance(data, dict) else None
-                    if status == 200 and isinstance(raw_pts, list) and raw_pts:
-                        ticks: list[tuple[datetime, float]] = []
-                        for pt in raw_pts:
-                            if not isinstance(pt, list) or len(pt) < 2:
-                                continue
-                            ms = _parse_num(pt[0])
-                            px = _parse_num(pt[1])
-                            if ms is None or px is None or px <= 0:
-                                continue
-                            # NSE chart-databyindex encodes IST wall-clock time as UTC epoch ms
-                            ts_utc = datetime.fromtimestamp((ms / 1000.0) - 19800.0, tz=timezone.utc)
-                            ticks.append((ts_utc, px))
-                        nse_candles = self.aggregate_ticks_to_5m_candles(ticks)
-                        if nse_candles:
-                            self._nse_chart_cache[key] = (now_mono, list(nse_candles))
-                except Exception as exc:
-                    logger.warning("NSE chart-databyindex fetch failed for %s: %s", key, exc)
+            if cached_entry is not None:
+                cached_at, cached_candles = cached_entry
+                if (now_mono - cached_at) >= 60.0:
+                    # Stale-while-revalidate: return cached bars immediately and refresh in background
+                    self._ensure_nse_chart_task(key, identifier)
+                return self._merge_local_candle(cached_candles, local_candles)
 
-            if nse_candles:
-                # Merge latest local forming candle if same or newer bucket
-                if local_candles:
-                    last_local = local_candles[-1]
-                    if last_local.ts == nse_candles[-1].ts:
-                        prev = nse_candles[-1]
-                        nse_candles[-1] = ChartPoint(
-                            ts=prev.ts,
-                            ltp=last_local.ltp,
-                            open=prev.open,
-                            high=max(prev.high or prev.ltp, last_local.high or last_local.ltp),
-                            low=min(prev.low or prev.ltp, last_local.low or last_local.ltp),
-                            close=last_local.ltp,
-                        )
-                    elif last_local.ts > nse_candles[-1].ts:
-                        nse_candles.append(last_local)
-                return nse_candles
+            last_fail = self._nse_chart_failed_at.get(key)
+            if last_fail is None or (now_mono - last_fail) >= 30.0:
+                task = self._ensure_nse_chart_task(key, identifier)
+                # Wait briefly for a fast NSE response; if slow, return local candles right away
+                # while the background task finishes populating the cache.
+                try:
+                    nse_candles = await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                    if nse_candles:
+                        return self._merge_local_candle(nse_candles, local_candles)
+                except asyncio.TimeoutError:
+                    pass
 
         return local_candles or self.get_chart_history(key)
 
