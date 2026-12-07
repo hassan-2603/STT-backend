@@ -1,7 +1,7 @@
 import asyncio
 import calendar
 from collections import deque
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import time
@@ -26,6 +26,18 @@ from app.models.db_models import (
 from app.services.config_service import get_or_create_scanner_config
 
 logger = logging.getLogger(__name__)
+
+def _is_trade_history_sync_window(now_utc: Optional[datetime] = None) -> bool:
+    """
+    Allow syncing Zebu PositionBook into trade_history only from 09:00 IST to 23:30 IST.
+    After 23:30 IST (and after midnight 00:00-08:59 IST before market open), Zebu still
+    returns the previous day's PositionBook, so we do NOT write those stale rows onto
+    the new calendar date.
+    """
+    ist_now = (now_utc or datetime.now(timezone.utc)).astimezone(IST)
+    minutes_since_midnight = ist_now.hour * 60 + ist_now.minute
+    return (9 * 60) <= minutes_since_midnight <= (23 * 60 + 30)
+
 
 CANONICAL_LOT_SIZES: dict[str, int] = {
     "NIFTY": 65,
@@ -882,26 +894,27 @@ class OrderManager:
                                 "closed_at": closed_at_now.isoformat(),
                             }
                         )
-                        try:
-                            await self.upsert_trade_history(
-                                db,
-                                trade_uid=f"LIVE:{today_ist.isoformat()}:{exch}:{tsym}:{prd}",
-                                trade_date=today_ist,
-                                mode="LIVE",
-                                exchange=exch,
-                                trading_symbol=tsym,
-                                quantity=sold_qty,
-                                entry_price=round(buy_avg, 2) if buy_avg > 0 else None,
-                                exit_price=round(sell_avg, 2) if sell_avg > 0 else None,
-                                close_pct=close_pct,
-                                realized_pnl=round(rpnl, 2),
-                                close_reason=reason,
-                                closed_at=closed_at_now,
-                                commit=True,
-                            )
-                        except Exception as hist_exc:
-                            logger.debug("Live trade_history sync skipped for %s: %s", tsym, hist_exc)
-                            await db.rollback()
+                        if _is_trade_history_sync_window(closed_at_now):
+                            try:
+                                await self.upsert_trade_history(
+                                    db,
+                                    trade_uid=f"LIVE:{today_ist.isoformat()}:{exch}:{tsym}:{prd}",
+                                    trade_date=today_ist,
+                                    mode="LIVE",
+                                    exchange=exch,
+                                    trading_symbol=tsym,
+                                    quantity=sold_qty,
+                                    entry_price=round(buy_avg, 2) if buy_avg > 0 else None,
+                                    exit_price=round(sell_avg, 2) if sell_avg > 0 else None,
+                                    close_pct=close_pct,
+                                    realized_pnl=round(rpnl, 2),
+                                    close_reason=reason,
+                                    closed_at=closed_at_now,
+                                    commit=True,
+                                )
+                            except Exception as hist_exc:
+                                logger.debug("Live trade_history sync skipped for %s: %s", tsym, hist_exc)
+                                await db.rollback()
                     # Clean up completed target tracker once position is flat
                     for eid, info in list(self._live_targets.items()):
                         if (
