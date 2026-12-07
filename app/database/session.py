@@ -10,18 +10,39 @@ _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize PostgreSQL URLs to use the asyncpg driver automatically."""
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql+asyncpg://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+asyncpg://" + url[len("postgresql://"):]
+    return url
+
+
 def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         settings = get_settings()
         settings.ensure_data_dir()
-        connect_args = {"timeout": 30} if settings.database_url.startswith("sqlite") else {}
-        _engine = create_async_engine(
-            settings.database_url,
-            echo=False,
-            future=True,
-            connect_args=connect_args,
-        )
+        db_url = normalize_database_url(settings.database_url)
+        if db_url.startswith("sqlite"):
+            _engine = create_async_engine(
+                db_url,
+                echo=False,
+                future=True,
+                connect_args={"timeout": 30},
+            )
+        else:
+            _engine = create_async_engine(
+                db_url,
+                echo=False,
+                future=True,
+                pool_pre_ping=True,
+                pool_recycle=1800,
+                pool_size=10,
+                max_overflow=20,
+            )
     return _engine
 
 

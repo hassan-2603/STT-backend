@@ -1,4 +1,5 @@
 import asyncio
+import calendar
 from collections import deque
 from datetime import date, datetime, timezone
 import json
@@ -10,6 +11,7 @@ import uuid
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.brokers.zebu_auth import IST
 from app.brokers.zebu_broker import ZebuMyntBroker, zebu_broker
 from app.brokers.zebu_orders import ZebuOrderClient, round_to_tick
 from app.core.config import Settings, get_settings
@@ -19,6 +21,7 @@ from app.models.db_models import (
     OrderRecord,
     PositionRecord,
     TradeAuditRecord,
+    TradeHistoryRecord,
 )
 from app.services.config_service import get_or_create_scanner_config
 
@@ -254,6 +257,24 @@ class OrderManager:
                             pos.close_reason = f"Target +{int(round(pos.target_pct))}% hit"
                             pos.is_open = False
                             pos.closed_at = datetime.now(timezone.utc)
+                            await self.upsert_trade_history(
+                                db,
+                                trade_uid=f"PAPER:{pos.id}",
+                                trade_date=pos.closed_at.astimezone(IST).date(),
+                                mode="PAPER",
+                                exchange=pos.exchange,
+                                trading_symbol=pos.trading_symbol,
+                                underlying=pos.underlying,
+                                strike=pos.strike,
+                                option_type=pos.option_type,
+                                quantity=pos.quantity,
+                                entry_price=pos.entry_price,
+                                exit_price=ltp,
+                                realized_pnl=pos.realized_pnl,
+                                close_reason=pos.close_reason,
+                                closed_at=pos.closed_at,
+                                commit=False,
+                            )
                             closed_any = True
                     if closed_any:
                         await db.commit()
@@ -844,6 +865,9 @@ class OrderManager:
                             reason = f"Target +{int(round(tgt))}% hit"
                         else:
                             reason = "Closed"
+                        closed_at_now = datetime.now(timezone.utc)
+                        today_ist = closed_at_now.astimezone(IST).date()
+                        sold_qty = int(p.get("daysellqty") or p.get("daybuyqty") or 0)
                         closed_live.append(
                             {
                                 "id": idx_pos + 1,
@@ -855,9 +879,29 @@ class OrderManager:
                                 "exit_price": round(sell_avg, 2) if sell_avg > 0 else None,
                                 "close_pct": close_pct,
                                 "realized_pnl": round(rpnl, 2),
-                                "closed_at": datetime.now(timezone.utc).isoformat(),
+                                "closed_at": closed_at_now.isoformat(),
                             }
                         )
+                        try:
+                            await self.upsert_trade_history(
+                                db,
+                                trade_uid=f"LIVE:{today_ist.isoformat()}:{exch}:{tsym}:{prd}",
+                                trade_date=today_ist,
+                                mode="LIVE",
+                                exchange=exch,
+                                trading_symbol=tsym,
+                                quantity=sold_qty,
+                                entry_price=round(buy_avg, 2) if buy_avg > 0 else None,
+                                exit_price=round(sell_avg, 2) if sell_avg > 0 else None,
+                                close_pct=close_pct,
+                                realized_pnl=round(rpnl, 2),
+                                close_reason=reason,
+                                closed_at=closed_at_now,
+                                commit=True,
+                            )
+                        except Exception as hist_exc:
+                            logger.debug("Live trade_history sync skipped for %s: %s", tsym, hist_exc)
+                            await db.rollback()
                     # Clean up completed target tracker once position is flat
                     for eid, info in list(self._live_targets.items()):
                         if (
@@ -1002,6 +1046,24 @@ class OrderManager:
         pos.close_reason = "Exited manually"
         pos.is_open = False
         pos.closed_at = datetime.now(timezone.utc)
+        await self.upsert_trade_history(
+            db,
+            trade_uid=f"PAPER:{pos.id}",
+            trade_date=pos.closed_at.astimezone(IST).date(),
+            mode="PAPER",
+            exchange=pos.exchange,
+            trading_symbol=pos.trading_symbol,
+            underlying=pos.underlying,
+            strike=pos.strike,
+            option_type=pos.option_type,
+            quantity=pos.quantity,
+            entry_price=pos.entry_price,
+            exit_price=exit_px,
+            realized_pnl=pos.realized_pnl,
+            close_reason=pos.close_reason,
+            closed_at=pos.closed_at,
+            commit=False,
+        )
         await db.commit()
         await self._audit(
             db,
@@ -1071,6 +1133,24 @@ class OrderManager:
             pos.close_reason = "Square-off all"
             pos.is_open = False
             pos.closed_at = now
+            await self.upsert_trade_history(
+                db,
+                trade_uid=f"PAPER:{pos.id}",
+                trade_date=now.astimezone(IST).date(),
+                mode="PAPER",
+                exchange=pos.exchange,
+                trading_symbol=pos.trading_symbol,
+                underlying=pos.underlying,
+                strike=pos.strike,
+                option_type=pos.option_type,
+                quantity=pos.quantity,
+                entry_price=pos.entry_price,
+                exit_price=exit_px,
+                realized_pnl=pos.realized_pnl,
+                close_reason=pos.close_reason,
+                closed_at=now,
+                commit=False,
+            )
         await db.commit()
         await self._audit(
             db,
@@ -1097,6 +1177,157 @@ class OrderManager:
             "payin": 0.0,
             "payout": 0.0,
             "available_margin": 0.0,
+        }
+
+    async def upsert_trade_history(
+        self,
+        db: AsyncSession,
+        *,
+        trade_uid: str,
+        trade_date: date,
+        mode: str,
+        exchange: str,
+        trading_symbol: str,
+        quantity: int,
+        realized_pnl: float,
+        close_reason: str,
+        entry_price: Optional[float] = None,
+        exit_price: Optional[float] = None,
+        close_pct: Optional[float] = None,
+        underlying: Optional[str] = None,
+        strike: Optional[float] = None,
+        option_type: Optional[str] = None,
+        closed_at: Optional[datetime] = None,
+        commit: bool = True,
+    ) -> TradeHistoryRecord:
+        computed_pct = close_pct
+        if computed_pct is None and entry_price and entry_price > 0 and exit_price is not None:
+            computed_pct = round(((exit_price - entry_price) / entry_price) * 100.0, 2)
+
+        res = await db.execute(
+            select(TradeHistoryRecord).where(TradeHistoryRecord.trade_uid == trade_uid).limit(1)
+        )
+        rec = res.scalar_one_or_none()
+        if rec is None:
+            rec = TradeHistoryRecord(
+                trade_uid=trade_uid,
+                trade_date=trade_date,
+                mode=mode.upper(),
+                exchange=exchange.upper(),
+                trading_symbol=trading_symbol,
+                underlying=underlying,
+                strike=strike,
+                option_type=option_type,
+                quantity=quantity,
+                entry_price=entry_price,
+                exit_price=exit_price,
+                close_pct=computed_pct,
+                realized_pnl=round(realized_pnl, 2),
+                close_reason=close_reason,
+                closed_at=closed_at or datetime.now(timezone.utc),
+            )
+            db.add(rec)
+        else:
+            rec.quantity = quantity
+            rec.entry_price = entry_price
+            rec.exit_price = exit_price
+            rec.close_pct = computed_pct
+            rec.realized_pnl = round(realized_pnl, 2)
+            rec.close_reason = close_reason
+            if closed_at is not None:
+                rec.closed_at = closed_at
+        if commit:
+            await db.commit()
+        return rec
+
+    async def get_trade_calendar_month(
+        self,
+        db: AsyncSession,
+        *,
+        year: int,
+        month: int,
+    ) -> dict[str, Any]:
+        last_day = calendar.monthrange(year, month)[1]
+        start_dt = date(year, month, 1)
+        end_dt = date(year, month, last_day)
+
+        res = await db.execute(
+            select(TradeHistoryRecord)
+            .where(
+                TradeHistoryRecord.trade_date >= start_dt,
+                TradeHistoryRecord.trade_date <= end_dt,
+            )
+            .order_by(TradeHistoryRecord.trade_date, TradeHistoryRecord.closed_at)
+        )
+        rows = list(res.scalars().all())
+
+        by_day: dict[str, dict[str, Any]] = {}
+        month_pnl = 0.0
+        for r in rows:
+            key = r.trade_date.isoformat()
+            bucket = by_day.setdefault(
+                key,
+                {"date": key, "trade_count": 0, "wins": 0, "losses": 0, "net_pnl": 0.0},
+            )
+            pnl = float(r.realized_pnl or 0.0)
+            bucket["trade_count"] += 1
+            bucket["net_pnl"] = round(bucket["net_pnl"] + pnl, 2)
+            if pnl >= 0:
+                bucket["wins"] += 1
+            else:
+                bucket["losses"] += 1
+            month_pnl += pnl
+
+        return {
+            "year": year,
+            "month": month,
+            "total_trades": len(rows),
+            "month_pnl": round(month_pnl, 2),
+            "days": by_day,
+        }
+
+    async def get_trades_by_date(
+        self,
+        db: AsyncSession,
+        *,
+        target_date: date,
+    ) -> dict[str, Any]:
+        res = await db.execute(
+            select(TradeHistoryRecord)
+            .where(TradeHistoryRecord.trade_date == target_date)
+            .order_by(desc(TradeHistoryRecord.closed_at))
+        )
+        rows = list(res.scalars().all())
+        net_pnl = round(sum(float(r.realized_pnl or 0.0) for r in rows), 2)
+        wins = sum(1 for r in rows if float(r.realized_pnl or 0.0) >= 0)
+        losses = len(rows) - wins
+
+        return {
+            "date": target_date.isoformat(),
+            "total_trades": len(rows),
+            "wins": wins,
+            "losses": losses,
+            "net_pnl": net_pnl,
+            "trades": [
+                {
+                    "id": r.id,
+                    "trade_date": r.trade_date.isoformat(),
+                    "mode": r.mode,
+                    "exchange": r.exchange,
+                    "trading_symbol": r.trading_symbol,
+                    "underlying": r.underlying,
+                    "strike": r.strike,
+                    "option_type": r.option_type,
+                    "quantity": r.quantity,
+                    "entry_price": r.entry_price,
+                    "exit_price": r.exit_price,
+                    "close_pct": r.close_pct,
+                    "realized_pnl": round(float(r.realized_pnl or 0.0), 2),
+                    "close_reason": r.close_reason,
+                    "closed_at": r.closed_at.isoformat() if r.closed_at else "",
+                }
+                for r in rows
+            ],
         }
 
     @staticmethod

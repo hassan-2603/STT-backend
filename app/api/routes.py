@@ -322,6 +322,23 @@ async def get_account_limits(db: AsyncSession = Depends(get_db)) -> dict:
     return await order_manager.get_limits(db)
 
 
+@router.get("/api/v1/trades/calendar", tags=["trading"])
+async def get_trades_calendar(
+    year: int = Query(..., ge=2020, le=2100),
+    month: int = Query(..., ge=1, le=12),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    return await order_manager.get_trade_calendar_month(db, year=year, month=month)
+
+
+@router.get("/api/v1/trades/by-date", tags=["trading"])
+async def get_trades_by_date(
+    trade_date: date = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    return await order_manager.get_trades_by_date(db, target_date=trade_date)
+
+
 @router.get("/api/v1/market/snapshot", response_model=MarketSnapshotResponse, tags=["market"])
 async def get_market_snapshot(db: AsyncSession = Depends(get_db)) -> MarketSnapshotResponse:
     record = await get_or_create_scanner_config(db)

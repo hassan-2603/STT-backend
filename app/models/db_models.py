@@ -166,3 +166,26 @@ class TradeAuditRecord(Base):
     response_payload: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class TradeHistoryRecord(Base):
+    """Permanent calendar-indexed archive of every closed LIVE and PAPER trade."""
+
+    __tablename__ = "trade_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trade_uid: Mapped[str] = mapped_column(String(160), unique=True, nullable=False, index=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="LIVE", index=True)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False, default="NFO")
+    trading_symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    underlying: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    strike: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    option_type: Mapped[Optional[str]] = mapped_column(String(4), nullable=True)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    entry_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    exit_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    close_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    realized_pnl: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    close_reason: Mapped[str] = mapped_column(String(128), nullable=False, default="Closed")
+    closed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
