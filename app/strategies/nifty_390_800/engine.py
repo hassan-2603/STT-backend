@@ -38,6 +38,7 @@ from app.models.db_models import (
     N390800LegStateRecord,
     N390800OrderRecord,
     N390800TradeHistoryRecord,
+    TradeHistoryRecord,
 )
 from app.services.order_manager import SebiOrderRateLimiter
 from app.services.config_service import get_or_create_scanner_config
@@ -1721,6 +1722,25 @@ class Nifty390800Engine:
                 close_pct=close_pct,
                 exit_reason=exit_reason,
                 opened_at=leg.opened_at or now_ist.astimezone(timezone.utc),
+                closed_at=now_ist.astimezone(timezone.utc),
+            )
+        )
+        db.add(
+            TradeHistoryRecord(
+                trade_uid=f"AUTO800-{cfg.execution_mode}-{leg.side}-{uuid.uuid4().hex[:10].upper()}",
+                trade_date=now_ist.date(),
+                mode=cfg.execution_mode,
+                exchange=leg.exchange or "NFO",
+                trading_symbol=leg.trading_symbol or "",
+                underlying="NIFTY",
+                strike=float(leg.strike or 0.0),
+                option_type=leg.side,
+                quantity=qty,
+                entry_price=round(avg_entry, 2),
+                exit_price=round(exit_price, 2),
+                close_pct=close_pct,
+                realized_pnl=net_pnl,
+                close_reason=f"[Auto ₹800] {exit_reason}"[:128],
                 closed_at=now_ist.astimezone(timezone.utc),
             )
         )

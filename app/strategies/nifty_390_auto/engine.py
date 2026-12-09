@@ -15,6 +15,7 @@ import asyncio
 from datetime import date, datetime, timezone
 import logging
 from typing import Any, Optional
+import uuid
 
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +30,7 @@ from app.models.db_models import (
     Auto390OrderRecord,
     Auto390TradeHistoryRecord,
     InstrumentRecord,
+    TradeHistoryRecord,
 )
 from app.brokers.zebu_instruments import to_subscription_tokens
 from app.services.config_service import get_or_create_scanner_config
@@ -1413,6 +1415,25 @@ class Nifty390AutoEngine:
                 close_pct=close_pct,
                 exit_reason=exit_reason,
                 opened_at=leg.opened_at or now_ist.astimezone(timezone.utc),
+                closed_at=now_ist.astimezone(timezone.utc),
+            )
+        )
+        db.add(
+            TradeHistoryRecord(
+                trade_uid=f"AUTO40-{cfg.execution_mode}-{leg.side}-{uuid.uuid4().hex[:10].upper()}",
+                trade_date=now_ist.date(),
+                mode=cfg.execution_mode,
+                exchange=leg.exchange or "NFO",
+                trading_symbol=leg.trading_symbol or "",
+                underlying="NIFTY",
+                strike=float(leg.strike or 0.0),
+                option_type=leg.side,
+                quantity=qty,
+                entry_price=round(avg_entry, 2),
+                exit_price=round(exit_price, 2),
+                close_pct=close_pct,
+                realized_pnl=realized,
+                close_reason=f"[Auto 40%] {exit_reason}"[:128],
                 closed_at=now_ist.astimezone(timezone.utc),
             )
         )
