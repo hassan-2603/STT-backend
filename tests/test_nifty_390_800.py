@@ -655,3 +655,110 @@ async def test_dual_account_simultaneous_live_isolation(tmp_path: Path) -> None:
                 assert all((u == "ACC40A" and k == "TOK_ACC40A") or (u == "ACC800B" and k == "TOK_ACC800B") for (u, k, _) in placed_orders)
     finally:
         await engine.dispose()
+
+
+# ------------------------------------------------------------------
+# 9. Hard Block Same Client ID + Crash Target Recovery (No Double-Sell) + <=₹75 Stage 1 Protection
+# ------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_same_account_hard_block_crash_target_recovery_and_stage1_sl75(tmp_path: Path) -> None:
+    from app.brokers.zebu_auth import ZebuAuthService
+    from app.strategies.nifty_390_auto.engine import Nifty390AutoEngine
+
+    engine, sf, broker, _, _ = await _setup_env(tmp_path, lot_size=65)
+    try:
+        placed_sells: list[dict] = []
+        orderbook_state = {"has_open_sell": False}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            raw = request.content.decode()
+            jdata = json.loads(unquote(raw.split("jData=")[1].split("&")[0])) if "jData=" in raw else {}
+            if path.endswith("/QuickAuth"):
+                uid = jdata["uid"]
+                return httpx.Response(200, json={"stat": "Ok", "actid": uid, "susertoken": f"TOK_{uid}"})
+            if path.endswith("/PlaceOrder"):
+                if jdata.get("trantype") == "S":
+                    placed_sells.append(jdata)
+                return httpx.Response(200, json={"stat": "Ok", "norenordno": f"ORD{len(placed_sells) + 1}"})
+            if path.endswith("/PositionBook"):
+                return httpx.Response(200, json=[{"tsym": "NIFTY17DEC26C25500", "netqty": "65"}])
+            if path.endswith("/OrderBook"):
+                if orderbook_state["has_open_sell"]:
+                    return httpx.Response(
+                        200,
+                        json=[{"tsym": "NIFTY17DEC26C25500", "trantype": "S", "status": "OPEN", "qty": "65"}],
+                    )
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json={"stat": "Ok"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            settings = Settings()
+            auth_40 = ZebuAuthService(settings=settings, http_client=http, broker_name="zebu_auto_40")
+            auth_800 = ZebuAuthService(settings=settings, http_client=http, broker_name="zebu_auto_800")
+            order_client = ZebuOrderClient(http_client=http)
+
+            eng_40 = Nifty390AutoEngine(broker=broker, order_client=order_client, settings=settings, auth_service=auth_40)
+            eng_800 = Nifty390800Engine(broker=broker, order_client=order_client, settings=settings, auth_service=auth_800)
+
+            async with sf() as db:
+                # 1. Hard-block same Zebu Client ID running LIVE in both 40% and ₹800 simultaneously
+                await eng_40.connect_account(
+                    db, user_id="SAME99", password="pw", factor2="111111", vendor_code="VC1", api_secret="SEC1"
+                )
+                await eng_800.connect_account(
+                    db, user_id="SAME99", password="pw", factor2="111111", vendor_code="VC1", api_secret="SEC1"
+                )
+                await eng_40.update_config(db, execution_mode="LIVE")
+                await eng_40.set_enabled(db, True)
+                await eng_800.update_config(db, execution_mode="LIVE")
+                with pytest.raises(ValueError, match="same Zebu account"):
+                    await eng_800.set_enabled(db, True)
+
+                # 2. Crash-between-cancel-and-place recovery: open position with missing target -> re-places ONCE
+                leg = await eng_800.get_or_create_leg(db, "CE")
+                leg.status = "POSITION_OPEN"
+                leg.trading_symbol = "NIFTY17DEC26C25500"
+                leg.total_filled_qty = 65
+                leg.lot_size = 65
+                leg.active_target_group_id = None  # Simulates crash right after cancel, before new target placed
+                await db.commit()
+
+                rep1 = await eng_800.reconcile_with_broker(db)
+                assert rep1["reconciled"] is True
+                assert len(placed_sells) == 1  # Target ₹800 automatically restored!
+
+                # 3. Reconcile again when OrderBook ALREADY has an open SELL -> MUST NOT double-sell!
+                orderbook_state["has_open_sell"] = True
+                rep2 = await eng_800.reconcile_with_broker(db)
+                assert rep2["reconciled"] is True
+                assert len(placed_sells) == 1  # Zero duplicate SELL orders!
+
+        # 4. ₹800 Stage 1 crash <= ₹75 immediately exits instead of sitting unprotected
+        paper_800 = Nifty390800Engine(broker=broker)
+        async with sf() as db:
+            await paper_800.update_config(db, execution_mode="PAPER")
+            leg = await paper_800.get_or_create_leg(db, "PE")
+            leg.status = "AVERAGE_1_COMPLETED"
+            leg.exchange = "NFO"
+            leg.token = "2003"
+            leg.trading_symbol = "NIFTY17DEC26P25500"
+            leg.expiry_date = date(2026, 12, 17)
+            leg.strike = 25500.0
+            leg.lot_size = 65
+            leg.first_avg_done = True
+            leg.second_avg_done = False
+            leg.total_filled_qty = 390
+            leg.weighted_avg_price = 223.33
+            leg.total_cost_value = 390 * 223.33
+            leg.active_target_group_id = None
+            await db.commit()
+            await paper_800.set_enabled(db, True)
+
+            _set_ltp(broker, "2003", 72.0)
+            await paper_800.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 10, 45), ignore_staleness=True)
+            leg_after = await paper_800.get_or_create_leg(db, "PE")
+            assert leg_after.status == "STOPPED_OUT"
+    finally:
+        await engine.dispose()

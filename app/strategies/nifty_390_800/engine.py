@@ -265,6 +265,18 @@ class Nifty390800Engine:
                     raise ValueError(
                         "Connect a dedicated Zebu MYNT account inside NIFTY 390 (₹800) before starting LIVE mode."
                     )
+                # Hard block: never allow both ₹800 and 40% LIVE on the exact same Zebu Client ID
+                from app.models.db_models import Auto390ConfigRecord
+
+                other_cfg = (await db.execute(select(Auto390ConfigRecord).limit(1))).scalar_one_or_none()
+                if other_cfg and other_cfg.enabled and other_cfg.execution_mode == "LIVE":
+                    other_auth = ZebuAuthService(settings=self.settings, broker_name="zebu_auto_40")
+                    other_sess = await other_auth.get_active_session(db)
+                    if other_sess is not None and other_sess.user_id.strip().upper() == session.user_id.strip().upper():
+                        raise ValueError(
+                            f"Cannot run both NIFTY 390 (₹800) and NIFTY 390 (40%) LIVE on the same Zebu account "
+                            f"({mask_user_id(session.user_id)}). Connect a different Zebu account in one box first."
+                        )
                 await self.reconcile_with_broker(db)
             await self.ensure_expiry2_subscribed(db)
 
@@ -681,6 +693,17 @@ class Nifty390800Engine:
                         "local_qty": leg.total_filled_qty,
                     }
                     continue
+                # Broker qty matches local qty: ensure resting ₹800 SELL LIMIT exists without duplicating
+                has_live_broker_sell = any(
+                    str(o.get("tsym")) == leg.trading_symbol
+                    and str(o.get("trantype") or "").upper() == "S"
+                    and str(o.get("status") or "").upper() in ("OPEN", "PENDING", "TRIGGER_PENDING")
+                    for o in broker_orders
+                )
+                if not has_live_broker_sell and leg.total_filled_qty > 0:
+                    # Covers crash-between-cancel-and-place AND expired overnight NSE DAY target order
+                    leg.active_target_group_id = None
+                    await self._place_target_800_order(db, cfg=cfg, leg=leg, session=session)
             report["legs"][side] = {"status": leg.status, "matched": leg.status != "RECONCILIATION_REQUIRED"}
 
         await db.commit()
@@ -822,10 +845,13 @@ class Nifty390800Engine:
             return {"side": side, "status": leg.status}
 
         # Resume CARRY_FORWARD into its exact preserved stage on next trading day
+        # and re-place expired NSE DAY ₹800 resting target order cleanly
         if leg.status == "CARRY_FORWARD" and is_market_session(now_ist, self.holidays):
             resumed = "AVERAGE_2_COMPLETED" if leg.second_avg_done else ("AVERAGE_1_COMPLETED" if leg.first_avg_done else "POSITION_OPEN")
             self._transition(leg, resumed)
             await db.commit()
+            if leg.total_filled_qty > 0 and leg.trading_symbol:
+                await self._place_target_800_order(db, cfg=cfg, leg=leg, session=session)
 
         # Fetch live quote for attached contract
         ltp: Optional[float] = None
@@ -988,6 +1014,46 @@ class Nifty390800Engine:
                 session=session,
                 current_ltp=ltp,
             )
+            # Guard: do NOT fire Market BUY for remaining lots if premium already crashed <= ₹75 SL
+            if a_sum.status == "PARTIAL" and a_sum.remaining_qty > 0 and (ltp is None or ltp > STOP_LOSS_PRICE):
+                confirmed_orig, mkt_rem = await self.executor.complete_partial_group_at_market(
+                    db,
+                    order_group_id=leg.active_entry_group_id,
+                    mode=cfg.execution_mode,
+                    session=session,
+                    position_uid=leg.position_uid,
+                    lot_size=leg.lot_size,
+                    freeze_qty_units=cfg.freeze_qty_units,
+                    product=cfg.product,
+                    current_ltp=ltp,
+                )
+                if confirmed_orig.status == "UNCERTAIN":
+                    self._transition(leg, "RECONCILIATION_REQUIRED")
+                    leg.reconciliation_note = "Averaging partial cancel UNCERTAIN; reconcile before MKT completion."
+                    await db.commit()
+                    return {"side": side, "status": leg.status, "event": "AVG_CANCEL_UNCERTAIN"}
+
+                mkt_filled = mkt_rem.filled_qty if mkt_rem else 0
+                mkt_px = (mkt_rem.avg_fill_price if mkt_rem else None) or (ltp or 0.0)
+                total_added_qty = confirmed_orig.filled_qty + mkt_filled
+                total_added_cost = (confirmed_orig.filled_qty * (confirmed_orig.avg_fill_price or 0.0)) + (
+                    mkt_filled * mkt_px
+                )
+                if total_added_qty > 0:
+                    avg_add_px = total_added_cost / total_added_qty
+                    leg.buffer_window_started_at = None
+                    await self._finalize_averaging(
+                        db,
+                        cfg=cfg,
+                        leg=leg,
+                        session=session,
+                        is_avg1=is_avg1,
+                        added_qty=total_added_qty,
+                        added_price=avg_add_px,
+                        broker_order_id=(mkt_rem.broker_order_ids[0] if (mkt_rem and mkt_rem.broker_order_ids) else (confirmed_orig.broker_order_ids[0] if confirmed_orig.broker_order_ids else None)),
+                    )
+                    return {"side": side, "status": leg.status, "event": "AVG_PARTIAL_COMPLETED_MKT"}
+
             if a_sum.status == "COMPLETE" and a_sum.filled_qty > 0:
                 await self._finalize_averaging(
                     db,
@@ -1063,8 +1129,13 @@ class Nifty390800Engine:
             if ltp is None or ltp <= 0:
                 return {"side": side, "status": leg.status}
 
-            # PRIORITY 2: Stop-Loss ₹75 ONLY after second averaging (Section 10)
-            if leg.second_avg_done and ltp <= STOP_LOSS_PRICE:
+            # PRIORITY 2: Strict Stop-Loss / Below-₹85 Gap-Down Exit
+            # - After Stage 2: exit immediately if <= ₹75
+            # - Before Stage 2 (Stage 0 / Stage 1): exit immediately if < ₹85 (below Stage 2 buffer)
+            stage2_lower_bound = SECOND_AVG_TRIGGER - buy_buffer
+            if (leg.second_avg_done and ltp <= STOP_LOSS_PRICE) or (
+                not leg.second_avg_done and ltp < stage2_lower_bound
+            ):
                 return await self._initiate_exit(
                     db,
                     cfg=cfg,
@@ -1072,7 +1143,11 @@ class Nifty390800Engine:
                     session=session,
                     now_ist=now_ist,
                     purpose="SL_75",
-                    reason=f"Stop-loss hit (<= ₹75 @ ₹{ltp:.2f})",
+                    reason=(
+                        f"Stop-loss hit (<= ₹75 @ ₹{ltp:.2f})"
+                        if leg.second_avg_done
+                        else f"Gap-down exit (< ₹{stage2_lower_bound:g} before Stage 2 @ ₹{ltp:.2f})"
+                    ),
                     terminal_state="STOPPED_OUT",
                     current_ltp=ltp,
                     allow_same_day_reentry=False,

@@ -347,6 +347,63 @@ class N390800OrderExecutor:
         await db.commit()
         return await self.summarize_group(db, order_group_id)
 
+    async def complete_partial_group_at_market(
+        self,
+        db: AsyncSession,
+        *,
+        order_group_id: str,
+        mode: str,
+        session: Optional[ZebuSession],
+        position_uid: Optional[str],
+        lot_size: int,
+        freeze_qty_units: int,
+        product: str,
+        current_ltp: Optional[float],
+    ) -> tuple[N390800OrderGroupSummary, Optional[N390800OrderGroupSummary]]:
+        """
+        Cancel any unfilled portion of a partially-filled averaging order, confirm exact
+        filled quantity via Zebu SingleOrdHist (preventing cancel-vs-fill race), and submit
+        a Market order ONLY for the true remaining unfilled quantity.
+        """
+        confirmed_orig = await self.cancel_group_orders(
+            db,
+            order_group_id=order_group_id,
+            mode=mode,
+            session=session,
+        )
+        if confirmed_orig.status == "UNCERTAIN" or confirmed_orig.remaining_qty <= 0:
+            return (confirmed_orig, None)
+
+        first_row = (
+            await db.execute(
+                select(N390800OrderRecord)
+                .where(N390800OrderRecord.order_group_id == order_group_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if first_row is None:
+            return (confirmed_orig, None)
+
+        mkt_sum = await self.submit_group_order(
+            db,
+            mode=mode,
+            session=session,
+            position_uid=position_uid,
+            side=first_row.side,
+            purpose=f"{first_row.purpose}_MKT_REM",
+            exchange=first_row.exchange,
+            trading_symbol=first_row.trading_symbol,
+            trantype=first_row.trantype,
+            order_type="MKT",
+            total_units=confirmed_orig.remaining_qty,
+            lot_size=lot_size,
+            freeze_qty_units=freeze_qty_units,
+            requested_price=0.0,
+            product=product,
+            simulated_fill_price=current_ltp,
+        )
+        return (confirmed_orig, mkt_sum)
+
     async def summarize_group(
         self,
         db: AsyncSession,

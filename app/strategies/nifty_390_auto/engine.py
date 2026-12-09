@@ -241,6 +241,18 @@ class Nifty390AutoEngine:
                     raise ValueError(
                         "Connect a dedicated Zebu MYNT account inside NIFTY 390 (40%) before starting LIVE mode."
                     )
+                # Hard block: never allow both 40% and ₹800 LIVE on the exact same Zebu Client ID
+                from app.models.db_models import N390800ConfigRecord
+
+                other_cfg = (await db.execute(select(N390800ConfigRecord).limit(1))).scalar_one_or_none()
+                if other_cfg and other_cfg.enabled and other_cfg.execution_mode == "LIVE":
+                    other_auth = ZebuAuthService(settings=self.settings, broker_name="zebu_auto_800")
+                    other_sess = await other_auth.get_active_session(db)
+                    if other_sess is not None and other_sess.user_id.strip().upper() == session.user_id.strip().upper():
+                        raise ValueError(
+                            f"Cannot run both NIFTY 390 (40%) and NIFTY 390 (₹800) LIVE on the same Zebu account "
+                            f"({mask_user_id(session.user_id)}). Connect a different Zebu account in one box first."
+                        )
                 await self.reconcile_with_broker(db)
             await self.ensure_expiry2_subscribed(db)
         cfg.enabled = bool(enabled)
@@ -493,6 +505,17 @@ class Nifty390AutoEngine:
                         "local_qty": leg.total_qty_units,
                     }
                     continue
+                # Broker qty matches local qty: ensure resting target SELL LIMIT exists without duplicating
+                has_live_broker_sell = any(
+                    str(o.get("tsym")) == leg.trading_symbol
+                    and str(o.get("trantype") or "").upper() == "S"
+                    and str(o.get("status") or "").upper() in ("OPEN", "PENDING", "TRIGGER_PENDING")
+                    for o in broker_orders
+                )
+                if not has_live_broker_sell and leg.total_lots > 0 and leg.executable_target:
+                    # Covers crash-between-cancel-and-place AND expired overnight NSE DAY target order
+                    leg.active_target_group_id = None
+                    await self._place_or_replace_target_order(db, cfg=cfg, leg=leg, session=session)
             report["legs"][side] = {"status": leg.status, "matched": leg.status != "RECONCILIATION_REQUIRED"}
 
         await db.commit()
@@ -751,8 +774,8 @@ class Nifty390AutoEngine:
                 session=session,
                 current_ltp=ltp,
             )
-            # Per approved A2 & Audit 5A: confirm cancel first, check race fills, MKT only true remainder
-            if summary.status == "PARTIAL" and summary.remaining_qty > 0:
+            # Guard: do NOT fire Market BUY for remaining lots if premium already crashed <= ₹75 SL
+            if summary.status == "PARTIAL" and summary.remaining_qty > 0 and (ltp is None or ltp > STOP_LOSS_PRICE):
                 confirmed_orig, mkt_rem = await self.executor.complete_partial_group_at_market(
                     db,
                     order_group_id=leg.active_entry_group_id,
@@ -1007,11 +1030,12 @@ class Nifty390AutoEngine:
 
             gap_px = open_px if (is_market_open_tick and open_px is not None) else ltp
 
-            # 5d. STRICT STAGE 1 GAP-DOWN / <= ₹75 PRIORITY (Section 4):
-            # If in STAGE_1 and market opens below ₹90 (whether <= ₹75 OR between ₹75 and ₹90)
-            # OR any live tick falls <= ₹75: DO NOT place Stage 2 averaging BUY; exit immediately!
+            # 5d. STRICT STAGE 1 BELOW-₹85 / GAP-DOWN EXIT:
+            # If in STAGE_1 and price opens/drops strictly below ₹85 (90 - buffer, e.g. ₹80)
+            # OR market opens < ₹90: DO NOT place Stage 2 averaging BUY; exit immediately!
+            stage2_lower_bound = SECOND_AVG_TRIGGER_PRICE - buy_buffer
             if leg.status == "STAGE_1" and (
-                ltp <= STOP_LOSS_PRICE
+                ltp < stage2_lower_bound
                 or (is_market_open_tick and gap_px < SECOND_AVG_TRIGGER_PRICE)
             ):
                 return await self._trigger_immediate_exit(
@@ -1021,7 +1045,7 @@ class Nifty390AutoEngine:
                     session=session,
                     now_ist=now_ist,
                     purpose="SL_EXIT",
-                    reason=f"Gap-down SL exit in Stage 1 (< ₹90 @ ₹{gap_px:.2f})",
+                    reason=f"Gap-down exit in Stage 1 (< ₹{stage2_lower_bound:g} @ ₹{gap_px:.2f})",
                     current_ltp=gap_px,
                 )
 

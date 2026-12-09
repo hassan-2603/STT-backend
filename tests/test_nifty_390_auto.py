@@ -695,3 +695,98 @@ async def test_old_target_cancelled_on_averaging_and_new_target_triggers_immedia
             assert (await strat.get_or_create_leg(db, "CE")).status == "CLOSED_TODAY"
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_partial_avg_2_limit_plus_3_mkt_recalculates_exact_dynamic_40pct_target_and_cancels_old_target(
+    tmp_path: Path,
+) -> None:
+    """
+    Exact user scenario:
+    - 1 lot (65) bought @ ₹390 -> old target ₹545.00
+    - Avg 1 (5 lots = 325) @ ₹190: ONLY 2 lots (130) fill @ ₹190.00, remaining 3 lots (195) fill at MKT @ ₹194.00
+    - Exact combined avg MUST be (65*390 + 130*190 + 195*194) / 390 = 87880 / 390 = ₹225.3333 (NOT hardcoded 223.33!)
+    - Exact +40% target MUST be 225.3333 * 1.40 = ₹315.47 (exec ₹314.45), NOT hardcoded 312.67!
+    - Old ₹545.00 target MUST be cancelled, and hitting ₹314.45 MUST exit immediately with zero manual permission!
+    """
+    engine, sf, broker, _, _ = await _setup_env(tmp_path, lot_size=65)
+    try:
+        placed: list[dict] = []
+        cancelled: set[str] = set()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            ep = request.url.path.rstrip("/").split("/")[-1]
+            raw = request.content.decode()
+            jdata = json.loads(unquote(raw.split("jData=")[1].split("&")[0])) if "jData=" in raw else {}
+            if ep == "PlaceOrder":
+                placed.append(jdata)
+                return httpx.Response(200, json={"stat": "Ok", "norenordno": f"ORD{len(placed)}"})
+            if ep == "CancelOrder":
+                cancelled.add(jdata["norenordno"])
+                return httpx.Response(200, json={"stat": "Ok"})
+            if ep == "SingleOrdHist":
+                ord_no = jdata["norenordno"]
+                idx = int(ord_no.replace("ORD", "")) - 1
+                req = placed[idx]
+                if req["trantype"] == "B" and req["prctyp"] == "LMT" and float(req["prc"]) >= 380:
+                    return httpx.Response(200, json=[{"status": "COMPLETE", "fillshares": "65", "avgprc": "390.00"}])
+                if req["trantype"] == "B" and req["prctyp"] == "LMT" and float(req["prc"]) <= 200:
+                    st = "CANCELLED" if ord_no in cancelled else "OPEN"
+                    return httpx.Response(200, json=[{"status": st, "fillshares": "130", "avgprc": "190.00"}])
+                if req["trantype"] == "B" and req["prctyp"] == "MKT":
+                    return httpx.Response(200, json=[{"status": "COMPLETE", "fillshares": "195", "avgprc": "194.00"}])
+                if req["trantype"] == "S" and req["prctyp"] == "LMT":
+                    st = "CANCELLED" if ord_no in cancelled else "OPEN"
+                    return httpx.Response(200, json=[{"status": st, "fillshares": "0", "avgprc": "0.00"}])
+                if req["trantype"] == "S" and req["prctyp"] == "MKT":
+                    return httpx.Response(200, json=[{"status": "COMPLETE", "fillshares": "390", "avgprc": "314.45"}])
+            return httpx.Response(200, json=[])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = ZebuOrderClient(http_client=http)
+            strat = Nifty390AutoEngine(broker=broker, order_client=client)
+            live_session = ZebuSession(
+                user_id="Z12345",
+                account_id="Z12345",
+                susertoken="TOK",
+                expires_at=datetime.now(timezone.utc) + timedelta(hours=4),
+            )
+            async def _fake_session(_db):
+                return live_session
+            strat.auth.get_active_session = _fake_session  # type: ignore[method-assign]
+
+            async with sf() as db:
+                await strat.update_config(db, execution_mode="LIVE", base_lots=1)
+                await strat.set_enabled(db, True)
+
+                # 1. Enter 1 lot (65) @ ₹390 -> old target ₹545.00 placed
+                _set_ltp(broker, "2001", 390.0, open_px=390.0)
+                await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 9, 25))
+                leg = await strat.get_or_create_leg(db, "CE")
+                assert leg.status == "STAGE_0"
+                assert leg.executable_target == 545.00
+                old_target_ord = f"ORD{len(placed)}"
+
+                # 2. Drop to ₹190 -> Avg 1 submits 5 lots (325) @ ₹190, gets PARTIAL 2 lots (130) @ ₹190
+                _set_ltp(broker, "2001", 190.0)
+                await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 10, 0))
+                assert old_target_ord in cancelled  # Old ₹545 target MUST be cancelled!
+
+                # 3. Next tick: partial 2 lots @ ₹190 + remaining 3 lots MKT @ ₹194 -> exact dynamic avg & +40% target!
+                _set_ltp(broker, "2001", 194.0)
+                await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 10, 1))
+                leg = await strat.get_or_create_leg(db, "CE")
+                assert leg.status == "STAGE_1"
+                assert leg.total_qty_units == 390
+                assert round(leg.avg_price or 0.0, 2) == 225.33  # Exact (65*390 + 130*190 + 195*194) / 390
+                assert leg.theoretical_target == 315.47          # Exact 225.3333 * 1.40 (NOT hardcoded 312.67!)
+                assert leg.executable_target == 314.45           # Exact floor_to_tick(315.47 - 1.00)
+
+                # 4. Live tick reaches ₹314.45 -> Immediate automatic exit of ALL 390 units with ZERO manual input!
+                _set_ltp(broker, "2001", 314.45)
+                await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 11, 0))
+                leg = await strat.get_or_create_leg(db, "CE")
+                assert leg.status == "CLOSED_TODAY"
+                assert leg.total_qty_units == 0
+    finally:
+        await engine.dispose()
