@@ -1030,14 +1030,9 @@ class Nifty390AutoEngine:
 
             gap_px = open_px if (is_market_open_tick and open_px is not None) else ltp
 
-            # 5d. STRICT STAGE 1 BELOW-₹85 / GAP-DOWN EXIT:
-            # If in STAGE_1 and price opens/drops strictly below ₹85 (90 - buffer, e.g. ₹80)
-            # OR market opens < ₹90: DO NOT place Stage 2 averaging BUY; exit immediately!
-            stage2_lower_bound = SECOND_AVG_TRIGGER_PRICE - buy_buffer
-            if leg.status == "STAGE_1" and (
-                ltp < stage2_lower_bound
-                or (is_market_open_tick and gap_px < SECOND_AVG_TRIGGER_PRICE)
-            ):
+            # 5d. STRICT <= ₹75 STOP-LOSS EXIT IN STAGE 1:
+            # Exit ONLY when price reaches <= ₹75; above ₹75 (e.g. ₹75.05–₹95) averages Stage 2!
+            if leg.status == "STAGE_1" and ltp <= STOP_LOSS_PRICE:
                 return await self._trigger_immediate_exit(
                     db,
                     cfg=cfg,
@@ -1045,8 +1040,8 @@ class Nifty390AutoEngine:
                     session=session,
                     now_ist=now_ist,
                     purpose="SL_EXIT",
-                    reason=f"Gap-down exit in Stage 1 (< ₹{stage2_lower_bound:g} @ ₹{gap_px:.2f})",
-                    current_ltp=gap_px,
+                    reason=f"Stop-loss hit in Stage 1 (<= ₹75 @ ₹{ltp:.2f})",
+                    current_ltp=ltp,
                 )
 
             # 5e. STAGE 0 DOUBLE-GAP (Approved Rule A1): opens/drops <= ₹90 in STAGE_0 -> sell and exit!
@@ -1138,8 +1133,8 @@ class Nifty390AutoEngine:
                     return {"side": side, "status": leg.status, "event": "STAGE_1_FILLED"}
                 return {"side": side, "status": leg.status, "event": "STAGE_1_SUBMITTED"}
 
-            # 5g. Stage 2 Averaging: strictly within ±₹5 buffer (₹85-₹95), NEVER if gap < ₹90 or ltp <= ₹75
-            stage2_triggered = is_within_buy_buffer(ltp, SECOND_AVG_TRIGGER_PRICE, buy_buffer) and ltp > STOP_LOSS_PRICE
+            # 5g. Stage 2 Averaging: strictly above ₹75 up to ₹90 + buffer (₹75.05–₹95.00)
+            stage2_triggered = STOP_LOSS_PRICE < ltp <= (SECOND_AVG_TRIGGER_PRICE + buy_buffer + 1e-9)
             if leg.status == "STAGE_1" and stage2_triggered:
                 if leg.active_target_group_id:
                     cancel_t = await self.executor.cancel_group_orders(

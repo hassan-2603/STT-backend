@@ -526,13 +526,13 @@ async def test_stage1_gap_down_below_90_and_below_75_exits_without_stage2_buy(tm
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 9, 10, 0, 0))
             assert (await strat.get_or_create_leg(db, "CE")).status == "STAGE_1"
 
-            # Next morning CE gaps down below ₹90 but ABOVE ₹75 (opens at ₹82) -> MUST EXIT, NO Stage 2 BUY!
+            # Next morning CE opens at ₹82 (> ₹75 and <= ₹95) -> MUST average Stage 2 (exit ONLY at <= ₹75!)
             _set_ltp(broker, "2001", 82.0, 82.0)
             res = await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 5), is_market_open_tick=True)
-            assert res["CE"]["event"] == "SL_EXIT"
-            assert (await strat.get_or_create_leg(db, "CE")).status == "CLOSED_TODAY"
+            assert res["CE"]["event"] == "STAGE_2_FILLED"
+            assert (await strat.get_or_create_leg(db, "CE")).status == "STAGE_2"
 
-            # Verify ZERO AVG_2 orders were created for CE
+            # Verify AVG_2 order was created for CE at ₹82
             avg2_ce = (
                 await db.execute(
                     select(Auto390OrderRecord).where(
@@ -541,7 +541,7 @@ async def test_stage1_gap_down_below_90_and_below_75_exits_without_stage2_buy(tm
                     )
                 )
             ).scalars().all()
-            assert len(avg2_ce) == 0
+            assert len(avg2_ce) == 1
 
             # PE enters Stage 0 @ 390, averages Stage 1 @ 190, then gaps directly BELOW ₹75 (opens at ₹70)
             _set_ltp(broker, "2003", 390.0, 390.0)

@@ -1129,13 +1129,9 @@ class Nifty390800Engine:
             if ltp is None or ltp <= 0:
                 return {"side": side, "status": leg.status}
 
-            # PRIORITY 2: Strict Stop-Loss / Below-₹85 Gap-Down Exit
-            # - After Stage 2: exit immediately if <= ₹75
-            # - Before Stage 2 (Stage 0 / Stage 1): exit immediately if < ₹85 (below Stage 2 buffer)
-            stage2_lower_bound = SECOND_AVG_TRIGGER - buy_buffer
-            if (leg.second_avg_done and ltp <= STOP_LOSS_PRICE) or (
-                not leg.second_avg_done and ltp < stage2_lower_bound
-            ):
+            # PRIORITY 2: Strict ₹75 Stop-Loss Exit
+            # Exit strictly ONLY when price reaches <= ₹75; above ₹75 (₹75.05–₹95) averages Stage 2!
+            if ltp <= STOP_LOSS_PRICE:
                 return await self._initiate_exit(
                     db,
                     cfg=cfg,
@@ -1143,11 +1139,7 @@ class Nifty390800Engine:
                     session=session,
                     now_ist=now_ist,
                     purpose="SL_75",
-                    reason=(
-                        f"Stop-loss hit (<= ₹75 @ ₹{ltp:.2f})"
-                        if leg.second_avg_done
-                        else f"Gap-down exit (< ₹{stage2_lower_bound:g} before Stage 2 @ ₹{ltp:.2f})"
-                    ),
+                    reason=f"Stop-loss hit (<= ₹75 @ ₹{ltp:.2f})",
                     terminal_state="STOPPED_OUT",
                     current_ltp=ltp,
                     allow_same_day_reentry=False,
