@@ -315,19 +315,28 @@ async def test_carry_forward_expiry_exit_and_double_gap_sell_exit(tmp_path: Path
             leg_ce = await strat.get_or_create_leg(db, "CE")
             assert leg_ce.status == "CLOSED_TODAY"
 
-            # PE enters at 390, next morning opens at ₹80 (crosses BOTH 190 & 90) -> Approved A1: Sell & Exit!
+            # PE enters at 390, next morning opens at ₹80 (> ₹75) -> NEVER exits above ₹75; averages Stage 1 then Stage 2!
             _set_ltp(broker, "2003", 390.0, 390.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 9, 11, 0, 0))
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 9, 11, 0, 5))
             _set_ltp(broker, "2003", 80.0, 80.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 5), is_market_open_tick=True)
             leg_pe = await strat.get_or_create_leg(db, "PE")
+            assert leg_pe.status == "STAGE_1"
+            await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 10))
+            leg_pe = await strat.get_or_create_leg(db, "PE")
+            assert leg_pe.status == "STAGE_2"
+
+            # Only when price touches <= ₹75 does it exit SL!
+            _set_ltp(broker, "2003", 75.0)
+            await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 16, 0))
+            leg_pe = await strat.get_or_create_leg(db, "PE")
             assert leg_pe.status == "CLOSED_TODAY"
 
             hist = (await db.execute(select(Auto390TradeHistoryRecord))).scalars().all()
             reasons = [h.exit_reason for h in hist]
             assert any("Expiry day 3:29 PM exit" in r for r in reasons)
-            assert any("Double-gap exit" in r for r in reasons)
+            assert any("Stop-loss hit (<= ₹75)" in r for r in reasons)
     finally:
         await engine.dispose()
 

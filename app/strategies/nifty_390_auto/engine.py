@@ -1017,8 +1017,8 @@ class Nifty390AutoEngine:
                     allow_same_day_reentry=allow_reentry,
                 )
 
-            # 5c. STRICT ₹75 STOP-LOSS AFTER STAGE 2 (Section 4: immediate, zero buffer, zero candle wait)
-            if leg.status == "STAGE_2" and leg.stop_loss_active and ltp <= STOP_LOSS_PRICE:
+            # 5c. STRICT <= ₹75 STOP-LOSS EXIT (ONLY exits SL when price touches <= ₹75; NEVER exits SL above ₹75!)
+            if ltp <= STOP_LOSS_PRICE:
                 return await self._trigger_immediate_exit(
                     db,
                     cfg=cfg,
@@ -1026,43 +1026,14 @@ class Nifty390AutoEngine:
                     session=session,
                     now_ist=now_ist,
                     purpose="SL_EXIT",
-                    reason="Stop-loss hit (<= ₹75)" if ltp >= STOP_LOSS_PRICE else f"Gap SL exit @ ₹{ltp:.2f}",
+                    reason="Stop-loss hit (<= ₹75)" if ltp >= STOP_LOSS_PRICE else f"Stop-loss hit (<= ₹75 @ ₹{ltp:.2f})",
                     current_ltp=ltp,
                 )
 
             gap_px = open_px if (is_market_open_tick and open_px is not None) else ltp
 
-            # 5d. STRICT <= ₹75 STOP-LOSS EXIT IN STAGE 1:
-            # Exit ONLY when price reaches <= ₹75; above ₹75 (e.g. ₹75.05–₹95) averages Stage 2!
-            if leg.status == "STAGE_1" and ltp <= STOP_LOSS_PRICE:
-                return await self._trigger_immediate_exit(
-                    db,
-                    cfg=cfg,
-                    leg=leg,
-                    session=session,
-                    now_ist=now_ist,
-                    purpose="SL_EXIT",
-                    reason=f"Stop-loss hit in Stage 1 (<= ₹75 @ ₹{ltp:.2f})",
-                    current_ltp=ltp,
-                )
-
-            # 5e. STAGE 0 DOUBLE-GAP (Approved Rule A1): opens/drops <= ₹90 in STAGE_0 -> sell and exit!
-            if leg.status == "STAGE_0" and gap_px <= SECOND_AVG_TRIGGER_PRICE:
-                return await self._trigger_immediate_exit(
-                    db,
-                    cfg=cfg,
-                    leg=leg,
-                    session=session,
-                    now_ist=now_ist,
-                    purpose="GAP_EXIT",
-                    reason=f"Double-gap exit (<= ₹90 in Stage 0 @ ₹{gap_px:.2f})",
-                    current_ltp=gap_px,
-                )
-
-            # 5f. Stage 1 Averaging: within ±₹5 buffer (₹185-₹195) OR gap open below ₹190 (and > ₹90)
-            stage1_triggered = is_within_buy_buffer(ltp, FIRST_AVG_TRIGGER_PRICE, buy_buffer) or (
-                is_market_open_tick and SECOND_AVG_TRIGGER_PRICE < gap_px < FIRST_AVG_TRIGGER_PRICE
-            )
+            # 5f. Stage 1 Averaging: ANY price strictly above ₹75 up to ₹190 + buffer (₹75.05–₹195.00)
+            stage1_triggered = STOP_LOSS_PRICE < ltp <= (FIRST_AVG_TRIGGER_PRICE + buy_buffer + 1e-9)
             if leg.status == "STAGE_0" and stage1_triggered:
                 if leg.active_target_group_id:
                     cancel_t = await self.executor.cancel_group_orders(
