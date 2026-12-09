@@ -40,9 +40,12 @@ from app.models.db_models import (
     N390800TradeHistoryRecord,
 )
 from app.services.order_manager import SebiOrderRateLimiter
+from app.services.config_service import get_or_create_scanner_config
 from app.strategies.nifty_390_800.executor import N390800OrderExecutor
 from app.strategies.nifty_390_800.math_rules import (
     ALLOWED_UNDERLYING,
+    compute_buy_limit_in_buffer,
+    is_within_buy_buffer,
     FIRST_AVG_TRIGGER,
     FIXED_TARGET_PRICE,
     INITIAL_ENTRY_PRICE,
@@ -694,6 +697,10 @@ class Nifty390800Engine:
         if cfg.kill_switch_active:
             return {"skipped": "kill_switch_active"}
 
+        scanner_cfg = await get_or_create_scanner_config(db)
+        buy_buffer = max(0.0, float(scanner_cfg.buffer))
+        hold_seconds = max(1, int(scanner_cfg.hold_seconds))
+
         ist_now = to_ist(now_ist)
         session: Optional[ZebuSession] = None
         if cfg.execution_mode == "LIVE":
@@ -710,6 +717,8 @@ class Nifty390800Engine:
                     side=side,
                     session=session,
                     now_ist=ist_now,
+                    buy_buffer=buy_buffer,
+                    hold_seconds=hold_seconds,
                     is_market_open_tick=is_market_open_tick,
                     ignore_staleness=ignore_staleness,
                 )
@@ -723,6 +732,8 @@ class Nifty390800Engine:
         side: str,
         session: Optional[ZebuSession],
         now_ist: datetime,
+        buy_buffer: float = 5.0,
+        hold_seconds: int = 60,
         is_market_open_tick: bool = False,
         ignore_staleness: bool = False,
     ) -> dict[str, Any]:
@@ -760,6 +771,15 @@ class Nifty390800Engine:
                     age = abs((datetime.now(timezone.utc) - q.updated_at).total_seconds())
                     if age > cfg.stale_quote_seconds:
                         quote_stale = True
+
+        # Helper to check website BUY buffer validity window (default 60s)
+        def _buffer_expired() -> bool:
+            if leg.buffer_window_started_at is None:
+                return False
+            started = leg.buffer_window_started_at
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            return (now_utc - started).total_seconds() > hold_seconds
 
         # --- PRIORITY 1: Pending Exit Orders ---
         if leg.status in ("EXIT_ORDER_PENDING", "EXIT_PARTIALLY_FILLED") and leg.active_exit_group_id:
@@ -818,6 +838,7 @@ class Nifty390800Engine:
                 leg.target_price = FIXED_TARGET_PRICE
                 leg.opened_at = now_utc
                 leg.active_entry_group_id = None
+                leg.buffer_window_started_at = None
                 self._transition(leg, "POSITION_OPEN")
                 await self.log_event(
                     db,
@@ -855,16 +876,35 @@ class Nifty390800Engine:
                 await db.commit()
                 return {"side": side, "status": leg.status, "event": "ENTRY_REJECTED"}
 
-            if not is_fresh_entry_window(now_ist, self.holidays) and e_sum.filled_qty == 0:
-                await self.executor.cancel_group_orders(
+            if (_buffer_expired() or not is_fresh_entry_window(now_ist, self.holidays)) and e_sum.filled_qty == 0:
+                cancel_res = await self.executor.cancel_group_orders(
                     db,
                     order_group_id=leg.active_entry_group_id,
                     mode=cfg.execution_mode,
                     session=session,
                 )
+                if cancel_res.status == "COMPLETE" and cancel_res.filled_qty > 0:
+                    fill_px = cancel_res.avg_fill_price or INITIAL_ENTRY_PRICE
+                    leg.entry_price = fill_px
+                    leg.initial_filled_qty = cancel_res.filled_qty
+                    leg.total_filled_qty = cancel_res.filled_qty
+                    leg.total_cost_value = round(cancel_res.filled_qty * fill_px, 6)
+                    leg.weighted_avg_price = round(fill_px, 4)
+                    leg.first_avg_done = False
+                    leg.second_avg_done = False
+                    leg.target_price = FIXED_TARGET_PRICE
+                    leg.opened_at = now_utc
+                    leg.active_entry_group_id = None
+                    leg.buffer_window_started_at = None
+                    self._transition(leg, "POSITION_OPEN")
+                    await db.commit()
+                    await self._place_target_800_order(db, cfg=cfg, leg=leg, session=session)
+                    return {"side": side, "status": leg.status, "event": "ENTRY_FILLED_IN_CANCEL_RACE"}
+                ev_name = "ENTRY_BUFFER_TIMEOUT" if _buffer_expired() else "ENTRY_EXPIRED_315"
                 self._reset_leg(leg, next_state="WAITING_FOR_ENTRY")
+                leg.buffer_window_started_at = None
                 await db.commit()
-                return {"side": side, "status": leg.status, "event": "ENTRY_EXPIRED_315"}
+                return {"side": side, "status": leg.status, "event": ev_name}
 
             return {"side": side, "status": leg.status}
 
@@ -889,13 +929,34 @@ class Nifty390800Engine:
                     broker_order_id=a_sum.broker_order_ids[0] if a_sum.broker_order_ids else None,
                 )
                 return {"side": side, "status": leg.status, "event": "AVG_1_FILLED" if is_avg1 else "AVG_2_FILLED"}
-            if a_sum.status in ("REJECTED", "CANCELLED"):
+            if a_sum.status in ("REJECTED", "CANCELLED") or (_buffer_expired() and a_sum.filled_qty == 0):
+                if a_sum.status not in ("REJECTED", "CANCELLED"):
+                    cancel_res = await self.executor.cancel_group_orders(
+                        db,
+                        order_group_id=leg.active_entry_group_id,
+                        mode=cfg.execution_mode,
+                        session=session,
+                    )
+                    if cancel_res.status == "COMPLETE" and cancel_res.filled_qty > 0:
+                        leg.buffer_window_started_at = None
+                        await self._finalize_averaging(
+                            db,
+                            cfg=cfg,
+                            leg=leg,
+                            session=session,
+                            is_avg1=is_avg1,
+                            added_qty=cancel_res.filled_qty,
+                            added_price=cancel_res.avg_fill_price or (ltp or 0.0),
+                            broker_order_id=cancel_res.broker_order_ids[0] if cancel_res.broker_order_ids else None,
+                        )
+                        return {"side": side, "status": leg.status, "event": "AVG_FILLED_IN_CANCEL_RACE"}
                 prev_state = "POSITION_OPEN" if is_avg1 else "AVERAGE_1_COMPLETED"
                 self._transition(leg, prev_state)
                 leg.active_entry_group_id = None
+                leg.buffer_window_started_at = None
                 await db.commit()
                 await self._place_target_800_order(db, cfg=cfg, leg=leg, session=session)
-                return {"side": side, "status": leg.status, "event": "AVG_REJECTED"}
+                return {"side": side, "status": leg.status, "event": "AVG_TIMEOUT_OR_REJECTED"}
             return {"side": side, "status": leg.status}
 
         # --- ACTIVE POSITION EVALUATION (Strict Section 13 Priority) ---
@@ -1016,10 +1077,19 @@ class Nifty390800Engine:
             exec_px = open_px if (is_market_open_tick and open_px is not None) else ltp
             stage_qtys = calculate_stage_quantities(leg.base_quantity_locked)
 
-            # First Averaging: <= ₹190 (strictly once, only when not done)
-            if not leg.first_avg_done and exec_px <= FIRST_AVG_TRIGGER:
+            # First Averaging: within ±buffer (₹185-₹195) OR gap below ₹190 (strictly once)
+            avg1_triggered = is_within_buy_buffer(ltp, FIRST_AVG_TRIGGER, buy_buffer) or (
+                exec_px < FIRST_AVG_TRIGGER and exec_px > STOP_LOSS_PRICE
+            )
+            if not leg.first_avg_done and avg1_triggered:
                 avg1_qty = stage_qtys["average_1"]
-                if not await self._within_exposure_limit(db, cfg, added_cost=avg1_qty * exec_px):
+                avg1_limit_px = compute_buy_limit_in_buffer(
+                    exec_px,
+                    FIRST_AVG_TRIGGER,
+                    buffer=buy_buffer,
+                    tick_size=leg.tick_size,
+                )
+                if not await self._within_exposure_limit(db, cfg, added_cost=avg1_qty * avg1_limit_px):
                     await self.log_event(
                         db,
                         side=side,
@@ -1053,19 +1123,28 @@ class Nifty390800Engine:
                     exchange=leg.exchange or "NFO",
                     trading_symbol=leg.trading_symbol or "",
                     trantype="B",
-                    order_type="MKT",
+                    order_type="LMT",
                     total_units=avg1_qty,
                     lot_size=leg.lot_size,
                     freeze_qty_units=cfg.freeze_qty_units,
-                    requested_price=exec_px,
+                    requested_price=avg1_limit_px,
                     tick_size=leg.tick_size,
                     product=cfg.product,
-                    simulated_fill_price=exec_px,
+                    simulated_fill_price=avg1_limit_px,
                 )
                 leg.active_entry_group_id = a1_sum.order_group_id
+                leg.buffer_window_started_at = now_utc
                 self._transition(leg, "AVERAGE_1_PENDING")
                 await db.commit()
+                a1_sum = await self.executor.poll_group_status(
+                    db,
+                    order_group_id=a1_sum.order_group_id,
+                    mode=cfg.execution_mode,
+                    session=session,
+                    current_ltp=ltp,
+                )
                 if a1_sum.status == "COMPLETE" and a1_sum.filled_qty > 0:
+                    leg.buffer_window_started_at = None
                     await self._finalize_averaging(
                         db,
                         cfg=cfg,
@@ -1073,16 +1152,26 @@ class Nifty390800Engine:
                         session=session,
                         is_avg1=True,
                         added_qty=a1_sum.filled_qty,
-                        added_price=a1_sum.avg_fill_price or exec_px,
+                        added_price=a1_sum.avg_fill_price or avg1_limit_px,
                         broker_order_id=a1_sum.broker_order_ids[0] if a1_sum.broker_order_ids else None,
                     )
                     return {"side": side, "status": leg.status, "event": "AVG_1_FILLED"}
                 return {"side": side, "status": leg.status, "event": "AVG_1_SUBMITTED"}
 
-            # Second Averaging: <= ₹90 (strictly once, ONLY after first averaging completed)
-            if leg.first_avg_done and not leg.second_avg_done and exec_px <= SECOND_AVG_TRIGGER:
+            # Second Averaging: within ±buffer (₹85-₹95) OR gap below ₹90 (strictly > ₹75 SL, strictly after Avg 1)
+            avg2_triggered = (
+                is_within_buy_buffer(ltp, SECOND_AVG_TRIGGER, buy_buffer)
+                or (exec_px < SECOND_AVG_TRIGGER)
+            ) and ltp > STOP_LOSS_PRICE
+            if leg.first_avg_done and not leg.second_avg_done and avg2_triggered:
                 avg2_qty = stage_qtys["average_2"]
-                if not await self._within_exposure_limit(db, cfg, added_cost=avg2_qty * exec_px):
+                avg2_limit_px = compute_buy_limit_in_buffer(
+                    exec_px,
+                    SECOND_AVG_TRIGGER,
+                    buffer=buy_buffer,
+                    tick_size=leg.tick_size,
+                )
+                if not await self._within_exposure_limit(db, cfg, added_cost=avg2_qty * avg2_limit_px):
                     await self.log_event(
                         db,
                         side=side,
@@ -1116,19 +1205,28 @@ class Nifty390800Engine:
                     exchange=leg.exchange or "NFO",
                     trading_symbol=leg.trading_symbol or "",
                     trantype="B",
-                    order_type="MKT",
+                    order_type="LMT",
                     total_units=avg2_qty,
                     lot_size=leg.lot_size,
                     freeze_qty_units=cfg.freeze_qty_units,
-                    requested_price=exec_px,
+                    requested_price=avg2_limit_px,
                     tick_size=leg.tick_size,
                     product=cfg.product,
-                    simulated_fill_price=exec_px,
+                    simulated_fill_price=avg2_limit_px,
                 )
                 leg.active_entry_group_id = a2_sum.order_group_id
+                leg.buffer_window_started_at = now_utc
                 self._transition(leg, "AVERAGE_2_PENDING")
                 await db.commit()
+                a2_sum = await self.executor.poll_group_status(
+                    db,
+                    order_group_id=a2_sum.order_group_id,
+                    mode=cfg.execution_mode,
+                    session=session,
+                    current_ltp=ltp,
+                )
                 if a2_sum.status == "COMPLETE" and a2_sum.filled_qty > 0:
+                    leg.buffer_window_started_at = None
                     await self._finalize_averaging(
                         db,
                         cfg=cfg,
@@ -1136,7 +1234,7 @@ class Nifty390800Engine:
                         session=session,
                         is_avg1=False,
                         added_qty=a2_sum.filled_qty,
-                        added_price=a2_sum.avg_fill_price or exec_px,
+                        added_price=a2_sum.avg_fill_price or avg2_limit_px,
                         broker_order_id=a2_sum.broker_order_ids[0] if a2_sum.broker_order_ids else None,
                     )
                     return {"side": side, "status": leg.status, "event": "AVG_2_FILLED"}
@@ -1145,7 +1243,7 @@ class Nifty390800Engine:
             await db.commit()
             return {"side": side, "status": leg.status}
 
-        # --- PRIORITY 7: Fresh Exact ₹390 Entry (Section 6: 09:15 < t <= 15:15 IST) ---
+        # --- PRIORITY 7: Fresh Entry within Website ±₹5 Buffer (₹385–₹395, 09:15 < t <= 15:15 IST) ---
         if leg.status == "WAITING_FOR_ENTRY":
             if not is_fresh_entry_window(now_ist, self.holidays):
                 return {"side": side, "status": "WAITING_FOR_ENTRY"}
@@ -1153,11 +1251,11 @@ class Nifty390800Engine:
             if expiry_2 is None or not candidates:
                 return {"side": side, "status": "WAITING_FOR_ENTRY"}
 
-            # Exact ₹390 touch ONLY (never treat ₹391 or ₹389 as exact ₹390!)
+            # Match website ±buffer rule (e.g., ±₹5 -> ₹385-₹395), identical to 40%-target engine.
             # Also reject any candidate whose live quote is stale.
-            exact_390 = []
+            in_buffer = []
             for c in candidates:
-                if abs(c.ltp - INITIAL_ENTRY_PRICE) > 1e-6:
+                if not is_within_buy_buffer(c.ltp, INITIAL_ENTRY_PRICE, buy_buffer):
                     continue
                 if not ignore_staleness:
                     q = self.broker.quote_cache.get(c.exchange, c.token)
@@ -1165,15 +1263,21 @@ class Nifty390800Engine:
                         continue
                     if abs((datetime.now(timezone.utc) - q.updated_at).total_seconds()) > cfg.stale_quote_seconds:
                         continue
-                exact_390.append(c)
-            chosen = select_simultaneous_390_strike(exact_390)
+                in_buffer.append(c)
+            chosen = select_simultaneous_390_strike(in_buffer)
             if chosen is None:
                 return {"side": side, "status": "WAITING_FOR_ENTRY", "expiry": expiry_2.isoformat()}
 
             # Validate base_quantity against actual contract lot_size & exposure limit
             validate_base_quantity(cfg.base_quantity, chosen.lot_size)
             init_qty = calculate_stage_quantities(cfg.base_quantity)["initial"]
-            if not await self._within_exposure_limit(db, cfg, added_cost=init_qty * INITIAL_ENTRY_PRICE):
+            entry_limit_px = compute_buy_limit_in_buffer(
+                chosen.ltp,
+                INITIAL_ENTRY_PRICE,
+                buffer=buy_buffer,
+                tick_size=chosen.tick_size,
+            )
+            if not await self._within_exposure_limit(db, cfg, added_cost=init_qty * entry_limit_px):
                 await self.log_event(
                     db,
                     side=side,
@@ -1200,6 +1304,7 @@ class Nifty390800Engine:
             leg.base_quantity_locked = cfg.base_quantity
             leg.target_price = FIXED_TARGET_PRICE
             leg.last_ltp = chosen.ltp
+            leg.buffer_window_started_at = now_utc
 
             summary = await self.executor.submit_group_order(
                 db,
@@ -1211,11 +1316,11 @@ class Nifty390800Engine:
                 exchange=chosen.exchange,
                 trading_symbol=chosen.trading_symbol,
                 trantype="B",
-                order_type="LMT",  # Strictly BUY LIMIT at exactly ₹390 (never MKT)
+                order_type="LMT",  # BUY LIMIT strictly within ±buffer (never > 390 + buffer, never MKT)
                 total_units=init_qty,
                 lot_size=chosen.lot_size,
                 freeze_qty_units=cfg.freeze_qty_units,
-                requested_price=INITIAL_ENTRY_PRICE,
+                requested_price=entry_limit_px,
                 tick_size=chosen.tick_size,
                 product=cfg.product,
             )
@@ -1227,8 +1332,8 @@ class Nifty390800Engine:
                 instrument=chosen.trading_symbol,
                 premium=chosen.ltp,
                 state=leg.status,
-                trigger_condition="TOUCHED_390",
-                action=f"Submitted BUY LIMIT @ ₹390 for {init_qty} units",
+                trigger_condition=f"WITHIN_390_BUFFER_±{buy_buffer:g}",
+                action=f"Submitted BUY LIMIT @ ₹{entry_limit_px:.2f} for {init_qty} units",
                 requested_qty=init_qty,
                 broker_order_id=summary.broker_order_ids[0] if summary.broker_order_ids else None,
             )

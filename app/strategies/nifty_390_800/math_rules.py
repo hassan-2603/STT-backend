@@ -6,6 +6,7 @@ and validated state-machine transitions for the NIFTY 390 -> 800 Strategy.
 
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time
+import math
 from typing import Iterable, Optional
 
 from app.brokers.zebu_auth import IST
@@ -72,6 +73,39 @@ VALID_TRANSITIONS: dict[str, set[str]] = {
     "RECONCILIATION_REQUIRED": {"WAITING_FOR_ENTRY", "POSITION_OPEN", "AVERAGE_1_COMPLETED", "AVERAGE_2_COMPLETED", "DISABLED", "ERROR_SAFE_MODE"},
     "ERROR_SAFE_MODE": {"WAITING_FOR_ENTRY", "RECONCILIATION_REQUIRED", "DISABLED"},
 }
+
+
+def floor_to_tick(price: float, tick_size: float = 0.05) -> float:
+    """Always round DOWN to the nearest valid exchange tick (e.g. ₹0.05)."""
+    ti = tick_size if tick_size > 0 else 0.05
+    steps = math.floor((price / ti) + 1e-9)
+    return round(max(ti, steps * ti), 2)
+
+
+def is_within_buy_buffer(ltp: float, trigger_price: float, buffer: float = 5.0) -> bool:
+    """
+    Reuses the exact website ScannerConfig ±buffer rule:
+    abs(ltp - trigger_price) <= buffer (e.g. ±₹5 -> 385-395, 185-195, 85-95).
+    """
+    buf = max(0.0, float(buffer))
+    return (trigger_price - buf - 1e-9) <= ltp <= (trigger_price + buf + 1e-9)
+
+
+def compute_buy_limit_in_buffer(
+    ltp: float,
+    trigger_price: float,
+    *,
+    buffer: float = 5.0,
+    tick_size: float = 0.05,
+) -> float:
+    """
+    Compute BUY LIMIT price within the permitted ±buffer window:
+    - Never exceeds the upper boundary (trigger_price + buffer).
+    - Uses current LTP when inside [trigger - buffer, trigger + buffer], floored to tick.
+    """
+    upper_bound = trigger_price + max(0.0, float(buffer))
+    capped = min(ltp, upper_bound)
+    return floor_to_tick(capped, tick_size)
 
 
 def validate_transition(current_state: str, next_state: str) -> None:

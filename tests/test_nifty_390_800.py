@@ -214,20 +214,20 @@ async def test_exact_390_entry_315_cutoff_and_unaveraged_800_reentry(tmp_path: P
             await strat.set_enabled(db, True)
             now = _ist(2026, 12, 8, 9, 20)
 
-            # 391 and 389 MUST NOT trigger exact ₹390 entry
-            _set_ltp(broker, "2001", 391.0, open_px=400.0)
-            _set_ltp(broker, "2002", 389.0, open_px=395.0)
+            # Outside ±₹5 buffer (395.05 and 384.95) MUST NOT trigger entry
+            _set_ltp(broker, "2001", 395.05, open_px=400.0)
+            _set_ltp(broker, "2002", 384.95, open_px=380.0)
             await strat.evaluate_cycle(db, now_ist=now, ignore_staleness=True)
             leg = await strat.get_or_create_leg(db, "CE")
             assert leg.status == "WAITING_FOR_ENTRY"
 
-            # After 3:15 PM cutoff MUST NOT enter even at exact ₹390
+            # After 3:15 PM cutoff MUST NOT enter even inside ±₹5 buffer
             _set_ltp(broker, "2001", 390.0, open_px=400.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 15, 16), ignore_staleness=True)
             leg = await strat.get_or_create_leg(db, "CE")
             assert leg.status == "WAITING_FOR_ENTRY"
 
-            # Exact ₹390 within window -> submits BUY LIMIT @ ₹390 (ENTRY_ORDER_PENDING), then confirms fill on poll
+            # Inside ±₹5 buffer (₹390) within window -> submits BUY LIMIT, then confirms fill on poll
             await strat.evaluate_cycle(db, now_ist=now, ignore_staleness=True)
             leg = await strat.get_or_create_leg(db, "CE")
             assert leg.status == "ENTRY_ORDER_PENDING"
@@ -240,12 +240,23 @@ async def test_exact_390_entry_315_cutoff_and_unaveraged_800_reentry(tmp_path: P
             assert leg.target_price == FIXED_TARGET_PRICE == 800.0
             assert leg.second_avg_done is False
 
-            # Reach ₹800 without averaging -> closes trade & allows same-day re-entry
+            # PE independently enters at ₹394.50 (inside ±₹5 buffer) without affecting CE!
+            _set_ltp(broker, "2003", 394.50, open_px=395.0)
+            await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 9, 22), ignore_staleness=True)
+            await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 9, 23), ignore_staleness=True)
+            pe_leg = await strat.get_or_create_leg(db, "PE")
+            assert pe_leg.status == "POSITION_OPEN"
+            assert pe_leg.entry_price == 394.50
+            assert pe_leg.target_price == 800.0
+
+            # Reach ₹800 on CE without averaging -> closes CE & allows CE same-day re-entry; PE remains open!
             _set_ltp(broker, "2001", 800.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 11, 0), ignore_staleness=True)
             leg = await strat.get_or_create_leg(db, "CE")
+            pe_leg = await strat.get_or_create_leg(db, "PE")
             assert leg.status == "WAITING_FOR_ENTRY"
             assert leg.locked_until_next_day is None
+            assert pe_leg.status == "POSITION_OPEN"  # PE completely unaffected by CE exit
 
             hist = (await db.execute(select(N390800TradeHistoryRecord))).scalars().all()
             assert len(hist) == 1
@@ -253,14 +264,15 @@ async def test_exact_390_entry_315_cutoff_and_unaveraged_800_reentry(tmp_path: P
             assert hist[0].estimated_charges > 0
             assert hist[0].net_pnl == round(hist[0].gross_pnl - hist[0].estimated_charges, 2)
 
-            # Same-day re-entry on another strike touching ₹390 before 3:15 PM
+            # Same-day re-entry on another CE strike at ₹385.00 (lower ±₹5 buffer boundary) before 3:15 PM
             _set_ltp(broker, "2001", 810.0)
-            _set_ltp(broker, "2002", 390.0, open_px=392.0)
+            _set_ltp(broker, "2002", 385.0, open_px=392.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 13, 0), ignore_staleness=True)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 13, 1), ignore_staleness=True)
             leg = await strat.get_or_create_leg(db, "CE")
             assert leg.status == "POSITION_OPEN"
             assert leg.strike == 25600.0
+            assert leg.entry_price == 385.0
     finally:
         await engine.dispose()
 
@@ -279,8 +291,8 @@ async def test_averaging_1_and_2_keep_fixed_800_target_and_lock_day_on_exit(tmp_
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 9, 25), ignore_staleness=True)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 9, 26), ignore_staleness=True)
 
-            # Drop to ₹185 (gap below ₹190) -> First averaging executes 5B = 325 units @ 185
-            _set_ltp(broker, "2001", 185.0)
+            # Drop to ₹194.50 (inside ±₹5 buffer for ₹190) -> First averaging executes 5B = 325 units @ 194.50
+            _set_ltp(broker, "2001", 194.50)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 10, 0), ignore_staleness=True)
             leg = await strat.get_or_create_leg(db, "CE")
             assert leg.status == "AVERAGE_1_COMPLETED"
@@ -289,8 +301,8 @@ async def test_averaging_1_and_2_keep_fixed_800_target_and_lock_day_on_exit(tmp_
             assert leg.total_filled_qty == 65 + 325 == 390
             assert leg.target_price == 800.0  # Fixed ₹800 NEVER changes
 
-            # Drop to ₹85 (gap below ₹90) -> Second averaging executes 25B = 1625 units @ 85
-            _set_ltp(broker, "2001", 85.0)
+            # Drop to ₹94.00 (inside ±₹5 buffer for ₹90) -> Second averaging executes 25B = 1625 units @ 94.00
+            _set_ltp(broker, "2001", 94.00)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 10, 30), ignore_staleness=True)
             leg = await strat.get_or_create_leg(db, "CE")
             assert leg.status == "AVERAGE_2_COMPLETED"

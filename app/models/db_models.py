@@ -376,6 +376,7 @@ class N390800LegStateRecord(Base):
     active_entry_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     active_target_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     active_exit_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    buffer_window_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     exit_reason_pending: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     locked_until_next_day: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     reconciliation_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
