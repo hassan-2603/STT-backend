@@ -428,7 +428,7 @@ async def test_restart_persistence_broker_reconciliation_and_partial_fill_mkt(tm
                 enc = broker.auth.vault.encrypt(json.dumps({"uid": "Z12345", "actid": "Z12345", "susertoken": "LIVE_TOK"}))
                 db.add(
                     BrokerAccount(
-                        broker_name="zebu_mynt",
+                        broker_name="zebu_auto_40",
                         user_id_masked="Z1**45",
                         encrypted_access_token=enc,
                         token_expires_at=datetime.now(timezone.utc) + timedelta(hours=4),

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import BrokerAuthError
 from app.database.session import get_db
 from app.strategies.nifty_390_auto.engine import nifty_390_auto_engine
 
@@ -59,6 +60,52 @@ async def post_auto390_start(db: AsyncSession = Depends(get_db)) -> dict:
 async def post_auto390_stop(db: AsyncSession = Depends(get_db)) -> dict:
     await nifty_390_auto_engine.set_enabled(db, False)
     return await nifty_390_auto_engine.get_state_snapshot(db)
+
+
+class StrategyAccountConnectRequest(BaseModel):
+    user_id: str = Field(min_length=2)
+    password: str = Field(min_length=1)
+    factor2: Optional[str] = None
+    totp_secret: Optional[str] = None
+    vendor_code: str = Field(min_length=2)
+    api_secret: str = Field(min_length=2)
+    imei: Optional[str] = None
+
+
+@router.post("/connect-account")
+async def post_auto390_connect_account(
+    payload: StrategyAccountConnectRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        info = await nifty_390_auto_engine.connect_account(
+            db,
+            user_id=payload.user_id,
+            password=payload.password,
+            factor2=payload.factor2,
+            totp_secret=payload.totp_secret,
+            vendor_code=payload.vendor_code,
+            api_secret=payload.api_secret,
+            imei=payload.imei,
+        )
+    except BrokerAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"account": info, "state": await nifty_390_auto_engine.get_state_snapshot(db)}
+
+
+@router.post("/use-main-account")
+async def post_auto390_use_main_account(db: AsyncSession = Depends(get_db)) -> dict:
+    try:
+        info = await nifty_390_auto_engine.use_main_account(db)
+    except BrokerAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"account": info, "state": await nifty_390_auto_engine.get_state_snapshot(db)}
+
+
+@router.post("/disconnect-account")
+async def post_auto390_disconnect_account(db: AsyncSession = Depends(get_db)) -> dict:
+    await nifty_390_auto_engine.disconnect_account(db)
+    return {"state": await nifty_390_auto_engine.get_state_snapshot(db)}
 
 
 @router.post("/reconcile")

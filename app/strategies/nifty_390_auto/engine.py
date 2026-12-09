@@ -19,7 +19,7 @@ from typing import Any, Optional
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.brokers.zebu_auth import IST, ZebuSession
+from app.brokers.zebu_auth import IST, ZebuAuthService, ZebuSession, mask_user_id
 from app.brokers.zebu_broker import ZebuMyntBroker, zebu_broker
 from app.brokers.zebu_orders import ZebuOrderClient
 from app.core.config import Settings, get_settings
@@ -72,9 +72,11 @@ class Nifty390AutoEngine:
         order_client: Optional[ZebuOrderClient] = None,
         settings: Optional[Settings] = None,
         rate_limiter: Optional[SebiOrderRateLimiter] = None,
+        auth_service: Optional[ZebuAuthService] = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.broker = broker
+        self.auth = auth_service or ZebuAuthService(settings=self.settings, broker_name="zebu_auto_40")
         self.order_client = order_client or ZebuOrderClient(settings=self.settings)
         self.executor = Auto390OrderExecutor(
             order_client=self.order_client,
@@ -233,9 +235,11 @@ class Nifty390AutoEngine:
     async def set_enabled(self, db: AsyncSession, enabled: bool) -> Auto390ConfigRecord:
         cfg = await self.get_or_create_config(db)
         if enabled and cfg.execution_mode == "LIVE":
-            session = await self.broker.auth.get_active_session(db)
+            session = await self.auth.get_active_session(db)
             if session is None:
-                raise ValueError("Cannot enable LIVE NIFTY 390 automation without an active Zebu MYNT session.")
+                raise ValueError(
+                    "Connect a dedicated Zebu MYNT account inside NIFTY 390 (40%) before starting LIVE mode."
+                )
             await self.reconcile_with_broker(db)
             await self.ensure_expiry2_subscribed(db)
         cfg.enabled = bool(enabled)
@@ -285,6 +289,49 @@ class Nifty390AutoEngine:
     # Startup & Broker Reconciliation (Part 13)
     # ------------------------------------------------------------------
 
+    async def connect_account(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: str,
+        password: str,
+        factor2: Optional[str] = None,
+        totp_secret: Optional[str] = None,
+        vendor_code: str,
+        api_secret: str,
+        imei: Optional[str] = None,
+    ) -> dict[str, Any]:
+        account = await self.auth.login(
+            db,
+            user_id=user_id,
+            password=password,
+            factor2=factor2,
+            totp_secret=totp_secret,
+            vendor_code=vendor_code,
+            api_secret=api_secret,
+            imei=imei,
+        )
+        return {
+            "connected": True,
+            "user_id_masked": account.user_id_masked,
+            "expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None,
+        }
+
+    async def use_main_account(self, db: AsyncSession) -> dict[str, Any]:
+        account = await self.auth.clone_session_from(db)
+        return {
+            "connected": True,
+            "user_id_masked": account.user_id_masked,
+            "expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None,
+        }
+
+    async def disconnect_account(self, db: AsyncSession) -> None:
+        cfg = await self.get_or_create_config(db)
+        if cfg.execution_mode == "LIVE" and cfg.enabled:
+            cfg.enabled = False
+        await self.auth.disconnect(db)
+        await db.commit()
+
     async def reconcile_with_broker(self, db: AsyncSession) -> dict[str, Any]:
         """
         Compare persisted CE & PE leg states against live Zebu PositionBook and OrderBook.
@@ -292,10 +339,11 @@ class Nifty390AutoEngine:
         so duplicate or blind orders are never submitted.
         """
         cfg = await self.get_or_create_config(db)
-        session = await self.broker.auth.get_active_session(db)
+        session = await self.auth.get_active_session(db)
         report: dict[str, Any] = {
             "mode": cfg.execution_mode,
             "broker_connected": session is not None,
+            "broker_user_id_masked": mask_user_id(session.user_id) if session is not None else None,
             "legs": {},
         }
 
@@ -543,7 +591,7 @@ class Nifty390AutoEngine:
 
         session: Optional[ZebuSession] = None
         if cfg.execution_mode == "LIVE":
-            session = await self.broker.auth.get_active_session(db)
+            session = await self.auth.get_active_session(db)
             if session is None:
                 logger.warning("NIFTY 390 Auto paused: Zebu MYNT session expired/disconnected")
                 return {"skipped": "broker_not_authenticated"}
@@ -1366,7 +1414,7 @@ class Nifty390AutoEngine:
 
     async def get_state_snapshot(self, db: AsyncSession) -> dict[str, Any]:
         cfg = await self.get_or_create_config(db)
-        session = await self.broker.auth.get_active_session(db)
+        session = await self.auth.get_active_session(db)
         today = datetime.now(IST).date()
 
         legs_payload: dict[str, Any] = {}
@@ -1443,6 +1491,7 @@ class Nifty390AutoEngine:
                 "max_total_lots": cfg.base_lots * 31,
             },
             "broker_connected": session is not None,
+            "broker_user_id_masked": mask_user_id(session.user_id) if session is not None else None,
             "reconciled": self._reconciled,
             "last_tick_at": self._last_tick_at.isoformat() if self._last_tick_at else None,
             "legs": legs_payload,

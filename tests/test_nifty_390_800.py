@@ -542,7 +542,7 @@ async def test_live_partial_fill_timeout_and_reconciliation_mismatch(tmp_path: P
             )
             async def _fake_session(_db):
                 return live_session
-            broker.auth.get_active_session = _fake_session  # type: ignore[method-assign]
+            strat.auth.get_active_session = _fake_session  # type: ignore[method-assign]
 
             async with sf() as db:
                 await strat.update_config(db, execution_mode="LIVE")
@@ -575,5 +575,83 @@ async def test_live_partial_fill_timeout_and_reconciliation_mismatch(tmp_path: P
                 leg = await strat.get_or_create_leg(db, "CE")
                 assert leg.status == "RECONCILIATION_REQUIRED"
                 assert leg.reconciliation_note is not None
+    finally:
+        await engine.dispose()
+
+
+# ------------------------------------------------------------------
+# 8. Dual-Account Simultaneous LIVE Execution (40% in Account A, 800 in Account B)
+# ------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_dual_account_simultaneous_live_isolation(tmp_path: Path) -> None:
+    from app.brokers.zebu_auth import ZebuAuthService
+    from app.strategies.nifty_390_auto.engine import Nifty390AutoEngine
+
+    engine, sf, broker, _, _ = await _setup_env(tmp_path, lot_size=65)
+    try:
+        placed_orders: list[tuple[str, str, dict]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            raw = request.content.decode()
+            jdata = {}
+            jkey = ""
+            if "jData=" in raw:
+                jdata = json.loads(unquote(raw.split("jData=")[1].split("&")[0]))
+            if "jKey=" in raw:
+                jkey = unquote(raw.split("jKey=")[1].split("&")[0])
+            if path.endswith("/QuickAuth"):
+                uid = jdata["uid"]
+                return httpx.Response(200, json={"stat": "Ok", "actid": uid, "susertoken": f"TOK_{uid}"})
+            if path.endswith("/PlaceOrder"):
+                placed_orders.append((jdata.get("uid", ""), jkey, jdata))
+                return httpx.Response(200, json={"stat": "Ok", "norenordno": f"ORD_{jdata.get('uid')}_{len(placed_orders)}"})
+            if path.endswith("/SingleOrdHist"):
+                return httpx.Response(200, json=[{"stat": "Ok", "status": "COMPLETE", "fillshares": "65", "avgprc": "390.00"}])
+            if path.endswith("/OrderBook") or path.endswith("/PositionBook"):
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json={"stat": "Ok"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            settings = Settings()
+            auth_40 = ZebuAuthService(settings=settings, http_client=http, broker_name="zebu_auto_40")
+            auth_800 = ZebuAuthService(settings=settings, http_client=http, broker_name="zebu_auto_800")
+            order_client = ZebuOrderClient(http_client=http)
+
+            eng_40 = Nifty390AutoEngine(broker=broker, order_client=order_client, settings=settings, auth_service=auth_40)
+            eng_800 = Nifty390800Engine(broker=broker, order_client=order_client, settings=settings, auth_service=auth_800)
+
+            async with sf() as db:
+                # Connect Account A strictly to 40% strategy; 800 strategy must STILL be disconnected
+                await eng_40.connect_account(
+                    db, user_id="ACC40A", password="pw", factor2="123456", vendor_code="VC1", api_secret="SEC1"
+                )
+                assert (await eng_40.get_state_snapshot(db))["broker_connected"] is True
+                assert (await eng_800.get_dashboard_state(db))["broker_connected"] is False
+
+                # Connect Account B strictly to 800 strategy
+                await eng_800.connect_account(
+                    db, user_id="ACC800B", password="pw", factor2="654321", vendor_code="VC2", api_secret="SEC2"
+                )
+                assert (await eng_800.get_dashboard_state(db))["broker_connected"] is True
+
+                # Enable BOTH in LIVE mode simultaneously
+                await eng_40.update_config(db, execution_mode="LIVE")
+                await eng_40.set_enabled(db, True)
+                await eng_800.update_config(db, execution_mode="LIVE")
+                await eng_800.set_enabled(db, True)
+
+                _set_ltp(broker, "2001", 390.0, open_px=390.0)
+                await eng_40.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 9, 30))
+                await eng_800.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 9, 30), ignore_staleness=True)
+
+                # Verify 40% placed orders ONLY in ACC40A and 800 placed orders ONLY in ACC800B
+                uids_40 = [u for (u, k, d) in placed_orders if u == "ACC40A" and k == "TOK_ACC40A"]
+                uids_800 = [u for (u, k, d) in placed_orders if u == "ACC800B" and k == "TOK_ACC800B"]
+                assert len(uids_40) >= 1
+                assert len(uids_800) >= 1
+                # Ensure no mismatched uid/token ever occurred
+                assert all((u == "ACC40A" and k == "TOK_ACC40A") or (u == "ACC800B" and k == "TOK_ACC800B") for (u, k, _) in placed_orders)
     finally:
         await engine.dispose()

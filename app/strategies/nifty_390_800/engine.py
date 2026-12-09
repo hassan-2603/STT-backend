@@ -26,7 +26,7 @@ import uuid
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.brokers.zebu_auth import IST, ZebuSession
+from app.brokers.zebu_auth import IST, ZebuAuthService, ZebuSession, mask_user_id
 from app.brokers.zebu_broker import ZebuMyntBroker, zebu_broker
 from app.brokers.zebu_instruments import to_subscription_tokens
 from app.brokers.zebu_orders import ZebuOrderClient
@@ -84,9 +84,11 @@ class Nifty390800Engine:
         settings: Optional[Settings] = None,
         rate_limiter: Optional[SebiOrderRateLimiter] = None,
         holidays: Optional[set[date]] = None,
+        auth_service: Optional[ZebuAuthService] = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.broker = broker
+        self.auth = auth_service or ZebuAuthService(settings=self.settings, broker_name="zebu_auto_800")
         self.order_client = order_client or ZebuOrderClient(settings=self.settings)
         self.executor = N390800OrderExecutor(
             order_client=self.order_client,
@@ -258,9 +260,11 @@ class Nifty390800Engine:
             lot_size = await self.get_verified_nifty_lot_size(db)
             validate_base_quantity(cfg.base_quantity, lot_size)
             if cfg.execution_mode == "LIVE":
-                session = await self.broker.auth.get_active_session(db)
+                session = await self.auth.get_active_session(db)
                 if session is None:
-                    raise ValueError("Cannot start LIVE NIFTY 390 -> 800 without an active Zebu MYNT session.")
+                    raise ValueError(
+                        "Connect a dedicated Zebu MYNT account inside NIFTY 390 (₹800) before starting LIVE mode."
+                    )
                 await self.reconcile_with_broker(db)
                 await self.ensure_expiry2_subscribed(db)
 
@@ -280,6 +284,72 @@ class Nifty390800Engine:
     # Emergency Kill Switch & Confirmed Flatten (Section 17)
     # ------------------------------------------------------------------
 
+    async def connect_account(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: str,
+        password: str,
+        factor2: Optional[str] = None,
+        totp_secret: Optional[str] = None,
+        vendor_code: str,
+        api_secret: str,
+        imei: Optional[str] = None,
+    ) -> dict[str, Any]:
+        account = await self.auth.login(
+            db,
+            user_id=user_id,
+            password=password,
+            factor2=factor2,
+            totp_secret=totp_secret,
+            vendor_code=vendor_code,
+            api_secret=api_secret,
+            imei=imei,
+        )
+        await self.log_event(
+            db,
+            side="SYSTEM",
+            state="CONNECTED",
+            trigger_condition="ACCOUNT_CONNECTED",
+            action=f"Connected dedicated Zebu MYNT account {account.user_id_masked}",
+        )
+        await db.commit()
+        return {
+            "connected": True,
+            "user_id_masked": account.user_id_masked,
+            "expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None,
+        }
+
+    async def use_main_account(self, db: AsyncSession) -> dict[str, Any]:
+        account = await self.auth.clone_session_from(db)
+        await self.log_event(
+            db,
+            side="SYSTEM",
+            state="CONNECTED",
+            trigger_condition="USE_MAIN_ACCOUNT",
+            action=f"Linked to main website Zebu MYNT account {account.user_id_masked}",
+        )
+        await db.commit()
+        return {
+            "connected": True,
+            "user_id_masked": account.user_id_masked,
+            "expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None,
+        }
+
+    async def disconnect_account(self, db: AsyncSession) -> None:
+        cfg = await self.get_or_create_config(db)
+        if cfg.execution_mode == "LIVE" and cfg.enabled:
+            cfg.enabled = False
+        await self.auth.disconnect(db)
+        await self.log_event(
+            db,
+            side="SYSTEM",
+            state="DISCONNECTED",
+            trigger_condition="ACCOUNT_DISCONNECTED",
+            action="Disconnected dedicated Zebu MYNT account",
+        )
+        await db.commit()
+
     async def activate_kill_switch(self, db: AsyncSession) -> dict[str, Any]:
         """
         Stop new entries & averaging, cancel safe open entry orders, reconcile broker
@@ -288,7 +358,7 @@ class Nifty390800Engine:
         cfg = await self.get_or_create_config(db)
         cfg.kill_switch_active = True
         cfg.enabled = False
-        session = await self.broker.auth.get_active_session(db) if cfg.execution_mode == "LIVE" else None
+        session = await self.auth.get_active_session(db) if cfg.execution_mode == "LIVE" else None
 
         cancelled_groups: list[str] = []
         for side in SIDES:
@@ -346,7 +416,7 @@ class Nifty390800Engine:
         cfg = await self.get_or_create_config(db)
         cfg.enabled = False
         cfg.kill_switch_active = True
-        session = await self.broker.auth.get_active_session(db) if cfg.execution_mode == "LIVE" else None
+        session = await self.auth.get_active_session(db) if cfg.execution_mode == "LIVE" else None
         now_ist = to_ist()
         results: dict[str, Any] = {}
 
@@ -485,11 +555,12 @@ class Nifty390800Engine:
 
     async def reconcile_with_broker(self, db: AsyncSession) -> dict[str, Any]:
         cfg = await self.get_or_create_config(db)
-        session = await self.broker.auth.get_active_session(db)
+        session = await self.auth.get_active_session(db)
         now_utc = datetime.now(timezone.utc)
         report: dict[str, Any] = {
             "mode": cfg.execution_mode,
             "broker_connected": session is not None,
+            "broker_user_id_masked": mask_user_id(session.user_id) if session is not None else None,
             "legs": {},
         }
 
@@ -704,7 +775,7 @@ class Nifty390800Engine:
         ist_now = to_ist(now_ist)
         session: Optional[ZebuSession] = None
         if cfg.execution_mode == "LIVE":
-            session = await self.broker.auth.get_active_session(db)
+            session = await self.auth.get_active_session(db)
             if session is None:
                 return {"skipped": "broker_not_authenticated"}
 
@@ -1614,7 +1685,7 @@ class Nifty390800Engine:
 
     async def get_dashboard_state(self, db: AsyncSession) -> dict[str, Any]:
         cfg = await self.get_or_create_config(db)
-        session = await self.broker.auth.get_active_session(db)
+        session = await self.auth.get_active_session(db)
         lot_size = await self.get_verified_nifty_lot_size(db)
         today = datetime.now(IST).date()
 
@@ -1740,6 +1811,7 @@ class Nifty390800Engine:
             },
             "selected_expiry": selected_expiry_global,
             "broker_connected": session is not None,
+            "broker_user_id_masked": mask_user_id(session.user_id) if session is not None else None,
             "ws_connected": self.broker.ws_client.is_connected,
             "reconciled": self._reconciled,
             "last_broker_sync_at": self._last_sync_at.isoformat() if self._last_sync_at else None,

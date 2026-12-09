@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import BrokerAuthError
 from app.database.session import get_db
 from app.strategies.nifty_390_800.engine import nifty_390_800_engine
 
@@ -93,6 +94,52 @@ async def post_n390800_emergency_flatten(
         raise HTTPException(status_code=400, detail="Explicit confirmation (confirm=true) is required for emergency flatten.")
     result = await nifty_390_800_engine.emergency_flatten(db)
     return {"result": result, "state": await nifty_390_800_engine.get_dashboard_state(db)}
+
+
+class StrategyAccountConnectRequest(BaseModel):
+    user_id: str = Field(min_length=2)
+    password: str = Field(min_length=1)
+    factor2: Optional[str] = None
+    totp_secret: Optional[str] = None
+    vendor_code: str = Field(min_length=2)
+    api_secret: str = Field(min_length=2)
+    imei: Optional[str] = None
+
+
+@router.post("/connect-account")
+async def post_n390800_connect_account(
+    payload: StrategyAccountConnectRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    try:
+        info = await nifty_390_800_engine.connect_account(
+            db,
+            user_id=payload.user_id,
+            password=payload.password,
+            factor2=payload.factor2,
+            totp_secret=payload.totp_secret,
+            vendor_code=payload.vendor_code,
+            api_secret=payload.api_secret,
+            imei=payload.imei,
+        )
+    except BrokerAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"account": info, "state": await nifty_390_800_engine.get_dashboard_state(db)}
+
+
+@router.post("/use-main-account")
+async def post_n390800_use_main_account(db: AsyncSession = Depends(get_db)) -> dict:
+    try:
+        info = await nifty_390_800_engine.use_main_account(db)
+    except BrokerAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"account": info, "state": await nifty_390_800_engine.get_dashboard_state(db)}
+
+
+@router.post("/disconnect-account")
+async def post_n390800_disconnect_account(db: AsyncSession = Depends(get_db)) -> dict:
+    await nifty_390_800_engine.disconnect_account(db)
+    return {"state": await nifty_390_800_engine.get_dashboard_state(db)}
 
 
 @router.post("/reconcile")

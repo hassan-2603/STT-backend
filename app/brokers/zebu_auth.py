@@ -60,10 +60,12 @@ class ZebuAuthService:
         settings: Optional[Settings] = None,
         vault: Optional[SecretVault] = None,
         http_client: Optional[httpx.AsyncClient] = None,
+        broker_name: str = BROKER_NAME,
     ) -> None:
         self.settings = settings or get_settings()
         self.vault = vault or get_secret_vault(self.settings.app_encryption_key)
         self._http_client = http_client
+        self.broker_name = broker_name
 
     @staticmethod
     def build_quick_auth_payload(
@@ -140,11 +142,11 @@ class ZebuAuthService:
         encrypted_token = self.vault.encrypt(session_blob)
 
         result = await db.execute(
-            select(BrokerAccount).where(BrokerAccount.broker_name == BROKER_NAME).limit(1)
+            select(BrokerAccount).where(BrokerAccount.broker_name == self.broker_name).limit(1)
         )
         account = result.scalar_one_or_none()
         if account is None:
-            account = BrokerAccount(broker_name=BROKER_NAME)
+            account = BrokerAccount(broker_name=self.broker_name)
             db.add(account)
 
         account.user_id_masked = mask_user_id(uid)
@@ -156,17 +158,23 @@ class ZebuAuthService:
             SystemLogRecord(
                 level="INFO",
                 category="zebu_auth",
-                message=f"Zebu MYNT session established for {account.user_id_masked}; expires {expires_at.isoformat()}",
+                message=f"Zebu MYNT [{self.broker_name}] session established for {account.user_id_masked}; expires {expires_at.isoformat()}",
             )
         )
         await db.commit()
         await db.refresh(account)
-        logger.info("Zebu MYNT authenticated successfully for %s", account.user_id_masked)
+        logger.info("Zebu MYNT [%s] authenticated successfully for %s", self.broker_name, account.user_id_masked)
         return account
+
+    async def get_account_status(self, db: AsyncSession) -> tuple[bool, Optional[str]]:
+        session = await self.get_active_session(db)
+        if session is None:
+            return (False, None)
+        return (True, mask_user_id(session.user_id))
 
     async def get_active_session(self, db: AsyncSession) -> Optional[ZebuSession]:
         result = await db.execute(
-            select(BrokerAccount).where(BrokerAccount.broker_name == BROKER_NAME).limit(1)
+            select(BrokerAccount).where(BrokerAccount.broker_name == self.broker_name).limit(1)
         )
         account = result.scalar_one_or_none()
         if account is None or not account.is_connected or not account.encrypted_access_token:
@@ -192,9 +200,57 @@ class ZebuAuthService:
             expires_at=expires_at or next_0600_ist(),
         )
 
+    async def clone_session_from(
+        self,
+        db: AsyncSession,
+        source_broker_name: str = BROKER_NAME,
+    ) -> BrokerAccount:
+        """
+        Reuse an already-authenticated Zebu MYNT session (same susertoken, no second
+        QuickAuth login) so the main website feed token is never invalidated.
+        """
+        src_res = await db.execute(
+            select(BrokerAccount).where(BrokerAccount.broker_name == source_broker_name).limit(1)
+        )
+        src = src_res.scalar_one_or_none()
+        if src is None or not src.is_connected or not src.encrypted_access_token:
+            raise BrokerAuthError("Main website Zebu MYNT account is not connected. Connect it in the top bar first.")
+
+        now = datetime.now(timezone.utc)
+        expires_at = src.token_expires_at
+        if expires_at is not None:
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= now:
+                raise BrokerAuthError("Main website Zebu MYNT session has expired. Please reconnect it first.")
+
+        dst_res = await db.execute(
+            select(BrokerAccount).where(BrokerAccount.broker_name == self.broker_name).limit(1)
+        )
+        dst = dst_res.scalar_one_or_none()
+        if dst is None:
+            dst = BrokerAccount(broker_name=self.broker_name)
+            db.add(dst)
+
+        dst.user_id_masked = src.user_id_masked
+        dst.encrypted_access_token = src.encrypted_access_token
+        dst.token_expires_at = src.token_expires_at
+        dst.is_connected = True
+
+        db.add(
+            SystemLogRecord(
+                level="INFO",
+                category="zebu_auth",
+                message=f"Zebu MYNT [{self.broker_name}] linked to main website session ({src.user_id_masked}).",
+            )
+        )
+        await db.commit()
+        await db.refresh(dst)
+        return dst
+
     async def disconnect(self, db: AsyncSession) -> None:
         result = await db.execute(
-            select(BrokerAccount).where(BrokerAccount.broker_name == BROKER_NAME).limit(1)
+            select(BrokerAccount).where(BrokerAccount.broker_name == self.broker_name).limit(1)
         )
         account = result.scalar_one_or_none()
         if account is not None:
@@ -206,7 +262,7 @@ class ZebuAuthService:
                 SystemLogRecord(
                     level="INFO",
                     category="zebu_auth",
-                    message="Zebu MYNT session disconnected by user.",
+                    message=f"Zebu MYNT [{self.broker_name}] session disconnected by user.",
                 )
             )
             await db.commit()
