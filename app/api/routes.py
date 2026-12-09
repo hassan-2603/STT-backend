@@ -43,6 +43,7 @@ from app.services.config_service import (
 )
 from app.services.order_manager import order_manager
 from app.strategies.nifty_390_auto.engine import nifty_390_auto_engine
+from app.strategies.nifty_390_800.engine import nifty_390_800_engine
 from app.websocket.manager import ws_manager
 
 router = APIRouter()
@@ -98,6 +99,7 @@ async def zebu_login(
             tok = str(_quote.get("token") or _quote.get("tk") or "")
             if exch and tok:
                 nifty_390_auto_engine.notify_live_tick(exch, tok)
+                nifty_390_800_engine.notify_live_tick(exch, tok)
 
         await zebu_broker.ws_client.start(
             user_id=session.user_id,

@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.auto_390_routes import router as auto_390_router
+from app.api.nifty_390_800_routes import router as nifty_390_800_router
 from app.api.routes import router as api_router
 from app.brokers.source_manager import source_manager
 from app.brokers.zebu_broker import zebu_broker
@@ -18,6 +19,7 @@ from app.database.session import dispose_db, get_session_factory, init_db
 from app.services.order_manager import order_manager
 from app.services.scheduler import pre_market_scheduler
 from app.strategies.nifty_390_auto.engine import nifty_390_auto_engine
+from app.strategies.nifty_390_800.engine import nifty_390_800_engine
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                         tok = str(_quote.get("token") or _quote.get("tk") or "")
                         if exch and tok:
                             nifty_390_auto_engine.notify_live_tick(exch, tok)
+                            nifty_390_800_engine.notify_live_tick(exch, tok)
 
                     await zebu_broker.ws_client.start(
                         user_id=session.user_id,
@@ -59,11 +62,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             async with get_session_factory()() as db:
                 await nifty_390_auto_engine.reconcile_with_broker(db)
+                await nifty_390_800_engine.reconcile_with_broker(db)
         except Exception:
             logger.exception("Startup NIFTY 390 Auto broker reconciliation failed")
         await nifty_390_auto_engine.start()
+        await nifty_390_800_engine.start()
     yield
     logger.info("Shutting down Option Premium Scanner backend")
+    await nifty_390_800_engine.stop()
     await nifty_390_auto_engine.stop()
     await order_manager.stop_target_watcher()
     await source_manager.stop()
@@ -105,6 +111,7 @@ def create_app() -> FastAPI:
 
     app.include_router(api_router)
     app.include_router(auto_390_router)
+    app.include_router(nifty_390_800_router)
     return app
 
 

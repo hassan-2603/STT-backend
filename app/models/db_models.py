@@ -312,3 +312,152 @@ class Auto390TradeHistoryRecord(Base):
     exit_reason: Mapped[str] = mapped_column(String(64), nullable=False)
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     closed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+# =============================================================================
+# ISOLATED NIFTY 390 -> 800 AVERAGING STRATEGY TABLES (FIXED ₹800 TARGET)
+# =============================================================================
+
+
+class N390800ConfigRecord(Base):
+    """Persisted configuration for the isolated NIFTY 390 -> 800 Fixed-Target Strategy."""
+
+    __tablename__ = "n390_800_config"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # PAPER by default; LIVE requires explicit user activation
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="PAPER")
+    kill_switch_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # BASE QUANTITY in exchange units (validated as exact multiple of NIFTY lot_size; never silently rounded)
+    base_quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=65)
+    product: Mapped[str] = mapped_column(String(8), nullable=False, default="NRML")
+    freeze_qty_units: Mapped[int] = mapped_column(Integer, nullable=False, default=1800)
+    max_capital_exposure: Mapped[float] = mapped_column(Float, nullable=False, default=1000000.0)
+    stale_quote_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=15)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class N390800LegStateRecord(Base):
+    """Independent persisted state machine for NIFTY CE and NIFTY PE (fixed ₹800 target)."""
+
+    __tablename__ = "n390_800_leg_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    side: Mapped[str] = mapped_column(String(4), unique=True, nullable=False, index=True)  # "CE" | "PE"
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="WAITING_FOR_ENTRY")
+    position_uid: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+
+    # Locked contract for the life of the trade (Expiry 2 NIFTY only)
+    exchange: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    trading_symbol: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    expiry_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    strike: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    lot_size: Mapped[int] = mapped_column(Integer, nullable=False, default=65)
+    tick_size: Mapped[float] = mapped_column(Float, nullable=False, default=0.05)
+
+    # Actual confirmed fill accounting
+    base_quantity_locked: Mapped[int] = mapped_column(Integer, nullable=False, default=65)
+    entry_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    initial_filled_qty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_filled_qty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_cost_value: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    weighted_avg_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+    first_avg_done: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    second_avg_done: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    target_price: Mapped[float] = mapped_column(Float, nullable=False, default=800.0)
+    stop_loss_price: Mapped[float] = mapped_column(Float, nullable=False, default=75.0)
+    last_ltp: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    last_tick_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Order groups & daily gates
+    active_entry_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    active_target_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    active_exit_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    exit_reason_pending: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    locked_until_next_day: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    reconciliation_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    last_broker_sync_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    opened_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class N390800OrderRecord(Base):
+    """Every order slice submitted by the NIFTY 390 -> 800 strategy."""
+
+    __tablename__ = "n390_800_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    internal_order_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    order_group_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    position_uid: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    side: Mapped[str] = mapped_column(String(4), nullable=False, index=True)
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False)  # ENTRY | AVG_1 | AVG_2 | TARGET_800 | SL_75 | PROFIT_329 | EXPIRY_329 | EMERGENCY_FLATTEN
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="PAPER")
+    broker_order_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False, default="NFO")
+    trading_symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    trantype: Mapped[str] = mapped_column(String(4), nullable=False)
+    order_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    requested_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    filled_qty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    remaining_qty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    requested_price: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    avg_fill_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="SUBMITTED", index=True)
+    rejection_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    raw_response: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    executed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class N390800TradeHistoryRecord(Base):
+    """Completed trade archive with Gross P&L, Charges, and Net P&L."""
+
+    __tablename__ = "n390_800_trade_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    position_uid: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="PAPER")
+    side: Mapped[str] = mapped_column(String(4), nullable=False, index=True)
+    trading_symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    expiry_date: Mapped[date] = mapped_column(Date, nullable=False)
+    strike: Mapped[float] = mapped_column(Float, nullable=False)
+    base_quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    first_avg_done: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    second_avg_done: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    total_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    weighted_avg_entry: Mapped[float] = mapped_column(Float, nullable=False)
+    exit_price: Mapped[float] = mapped_column(Float, nullable=False)
+    gross_pnl: Mapped[float] = mapped_column(Float, nullable=False)
+    estimated_charges: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    net_pnl: Mapped[float] = mapped_column(Float, nullable=False)
+    close_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    exit_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    closed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class N390800EventLogRecord(Base):
+    """Immutable chronological audit trail for every strategy decision and broker event."""
+
+    __tablename__ = "n390_800_event_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+    side: Mapped[str] = mapped_column(String(8), nullable=False, index=True)  # CE | PE | SYSTEM
+    instrument: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    premium: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    trigger_condition: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_qty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    actual_execution: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    broker_order_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    result: Mapped[str] = mapped_column(String(32), nullable=False, default="OK")
+    error_detail: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
