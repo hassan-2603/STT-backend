@@ -42,6 +42,7 @@ from app.services.config_service import (
     update_scanner_config,
 )
 from app.services.order_manager import order_manager
+from app.strategies.nifty_390_auto.engine import nifty_390_auto_engine
 from app.websocket.manager import ws_manager
 
 router = APIRouter()
@@ -93,6 +94,10 @@ async def zebu_login(
     if payload.start_stream and session is not None:
         async def _on_zebu_tick(_quote: dict) -> None:
             source_manager.mark_zebu_quote_received()
+            exch = str(_quote.get("exchange") or _quote.get("e") or "")
+            tok = str(_quote.get("token") or _quote.get("tk") or "")
+            if exch and tok:
+                nifty_390_auto_engine.notify_live_tick(exch, tok)
 
         await zebu_broker.ws_client.start(
             user_id=session.user_id,

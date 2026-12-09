@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.auto_390_routes import router as auto_390_router
 from app.api.routes import router as api_router
 from app.brokers.source_manager import source_manager
 from app.brokers.zebu_broker import zebu_broker
@@ -16,6 +17,7 @@ from app.core.logging import setup_logging
 from app.database.session import dispose_db, get_session_factory, init_db
 from app.services.order_manager import order_manager
 from app.services.scheduler import pre_market_scheduler
+from app.strategies.nifty_390_auto.engine import nifty_390_auto_engine
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
                     async def _on_zebu_tick(_quote: dict) -> None:
                         source_manager.mark_zebu_quote_received()
+                        exch = str(_quote.get("exchange") or _quote.get("e") or "")
+                        tok = str(_quote.get("token") or _quote.get("tk") or "")
+                        if exch and tok:
+                            nifty_390_auto_engine.notify_live_tick(exch, tok)
 
                     await zebu_broker.ws_client.start(
                         user_id=session.user_id,
@@ -50,8 +56,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             logger.exception("Failed to restore Zebu MYNT session on startup")
         await source_manager.start(zebu_connected=restored_connected)
         await order_manager.start_target_watcher()
+        try:
+            async with get_session_factory()() as db:
+                await nifty_390_auto_engine.reconcile_with_broker(db)
+        except Exception:
+            logger.exception("Startup NIFTY 390 Auto broker reconciliation failed")
+        await nifty_390_auto_engine.start()
     yield
     logger.info("Shutting down Option Premium Scanner backend")
+    await nifty_390_auto_engine.stop()
     await order_manager.stop_target_watcher()
     await source_manager.stop()
     await pre_market_scheduler.stop()
@@ -91,6 +104,7 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(api_router)
+    app.include_router(auto_390_router)
     return app
 
 
