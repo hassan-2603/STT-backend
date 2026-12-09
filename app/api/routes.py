@@ -109,6 +109,11 @@ async def zebu_login(
         )
 
     await source_manager.on_zebu_connected(db=db)
+    try:
+        await nifty_390_auto_engine.ensure_expiry2_subscribed(db)
+        await nifty_390_800_engine.ensure_expiry2_subscribed(db)
+    except Exception:
+        pass
     cfg = await get_or_create_scanner_config(db)
     if session is not None and not cfg.kill_switch_active:
         mode_res = await order_manager.set_trading_mode(db, "LIVE")

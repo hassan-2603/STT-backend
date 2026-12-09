@@ -266,7 +266,7 @@ class Nifty390800Engine:
                         "Connect a dedicated Zebu MYNT account inside NIFTY 390 (₹800) before starting LIVE mode."
                     )
                 await self.reconcile_with_broker(db)
-                await self.ensure_expiry2_subscribed(db)
+            await self.ensure_expiry2_subscribed(db)
 
         cfg.enabled = bool(enabled)
         await self.log_event(
@@ -1526,6 +1526,7 @@ class Nifty390800Engine:
         current_ltp: Optional[float],
         allow_same_day_reentry: bool,
     ) -> dict[str, Any]:
+        remaining_units_to_exit = leg.total_filled_qty
         if leg.active_target_group_id:
             cancel_t = await self.executor.cancel_group_orders(
                 db,
@@ -1534,6 +1535,13 @@ class Nifty390800Engine:
                 session=session,
             )
             leg.active_target_group_id = None
+            if cancel_t.status == "UNCERTAIN":
+                self._transition(leg, "RECONCILIATION_REQUIRED")
+                leg.reconciliation_note = (
+                    f"Target ₹800 cancel UNCERTAIN before {purpose}; reconcile broker PositionBook to avoid double-sell."
+                )
+                await db.commit()
+                return {"side": leg.side, "status": leg.status, "event": f"{purpose}_CANCEL_UNCERTAIN"}
             if cancel_t.status == "COMPLETE" and cancel_t.filled_qty >= leg.total_filled_qty:
                 await self._finalize_closure(
                     db,
@@ -1547,6 +1555,21 @@ class Nifty390800Engine:
                     broker_order_id=cancel_t.broker_order_ids[0] if cancel_t.broker_order_ids else None,
                 )
                 return {"side": leg.side, "status": leg.status, "event": purpose}
+            if cancel_t.filled_qty > 0:
+                remaining_units_to_exit = max(0, leg.total_filled_qty - cancel_t.filled_qty)
+                if remaining_units_to_exit <= 0:
+                    await self._finalize_closure(
+                        db,
+                        cfg=cfg,
+                        leg=leg,
+                        exit_price=cancel_t.avg_fill_price or (current_ltp or FIXED_TARGET_PRICE),
+                        exit_reason=reason,
+                        terminal_state=terminal_state,
+                        now_ist=now_ist,
+                        allow_same_day_reentry=allow_same_day_reentry,
+                        broker_order_id=cancel_t.broker_order_ids[0] if cancel_t.broker_order_ids else None,
+                    )
+                    return {"side": leg.side, "status": leg.status, "event": purpose}
 
         summary = await self.executor.submit_group_order(
             db,
@@ -1559,7 +1582,7 @@ class Nifty390800Engine:
             trading_symbol=leg.trading_symbol or "",
             trantype="S",
             order_type="MKT",
-            total_units=leg.total_filled_qty,
+            total_units=remaining_units_to_exit,
             lot_size=leg.lot_size,
             freeze_qty_units=cfg.freeze_qty_units,
             tick_size=leg.tick_size,

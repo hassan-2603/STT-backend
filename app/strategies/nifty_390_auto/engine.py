@@ -234,13 +234,14 @@ class Nifty390AutoEngine:
 
     async def set_enabled(self, db: AsyncSession, enabled: bool) -> Auto390ConfigRecord:
         cfg = await self.get_or_create_config(db)
-        if enabled and cfg.execution_mode == "LIVE":
-            session = await self.auth.get_active_session(db)
-            if session is None:
-                raise ValueError(
-                    "Connect a dedicated Zebu MYNT account inside NIFTY 390 (40%) before starting LIVE mode."
-                )
-            await self.reconcile_with_broker(db)
+        if enabled:
+            if cfg.execution_mode == "LIVE":
+                session = await self.auth.get_active_session(db)
+                if session is None:
+                    raise ValueError(
+                        "Connect a dedicated Zebu MYNT account inside NIFTY 390 (40%) before starting LIVE mode."
+                    )
+                await self.reconcile_with_broker(db)
             await self.ensure_expiry2_subscribed(db)
         cfg.enabled = bool(enabled)
         await db.commit()
@@ -1281,6 +1282,7 @@ class Nifty390AutoEngine:
         allow_same_day_reentry: bool = False,
     ) -> dict[str, Any]:
         # Cancel any resting target SELL LIMIT before sending Market exit (handling fill-during-cancel race)
+        remaining_lots_to_exit = leg.total_lots
         if leg.active_target_group_id:
             cancel_t = await self.executor.cancel_group_orders(
                 db,
@@ -1289,7 +1291,14 @@ class Nifty390AutoEngine:
                 session=session,
             )
             leg.active_target_group_id = None
-            if cancel_t.status == "COMPLETE" and cancel_t.filled_qty > 0:
+            if cancel_t.status == "UNCERTAIN":
+                leg.status = "RECONCILIATION_REQUIRED"
+                leg.reconciliation_note = (
+                    f"Target order cancel UNCERTAIN before {purpose}; reconcile broker PositionBook to avoid double-sell."
+                )
+                await db.commit()
+                return {"side": leg.side, "status": leg.status, "event": f"{purpose}_CANCEL_UNCERTAIN"}
+            if cancel_t.status == "COMPLETE" and cancel_t.filled_qty >= leg.total_qty_units:
                 await self._record_trade_closure(
                     db,
                     cfg=cfg,
@@ -1300,6 +1309,20 @@ class Nifty390AutoEngine:
                     allow_same_day_reentry=allow_same_day_reentry,
                 )
                 return {"side": leg.side, "status": leg.status, "event": f"{purpose}_FILLED_BY_RESTING_TARGET"}
+            if cancel_t.filled_qty > 0:
+                rem_units = max(0, leg.total_qty_units - cancel_t.filled_qty)
+                remaining_lots_to_exit = rem_units // max(1, leg.lot_size)
+                if remaining_lots_to_exit <= 0:
+                    await self._record_trade_closure(
+                        db,
+                        cfg=cfg,
+                        leg=leg,
+                        exit_price=cancel_t.avg_fill_price or (current_ltp or leg.avg_price or 0.0),
+                        exit_reason=reason,
+                        now_ist=now_ist,
+                        allow_same_day_reentry=allow_same_day_reentry,
+                    )
+                    return {"side": leg.side, "status": leg.status, "event": f"{purpose}_FILLED_BY_RESTING_TARGET"}
 
         summary = await self.executor.submit_group_order(
             db,
@@ -1311,7 +1334,7 @@ class Nifty390AutoEngine:
             trading_symbol=leg.trading_symbol or "",
             trantype="S",
             order_type="MKT",
-            total_lots=leg.total_lots,
+            total_lots=remaining_lots_to_exit,
             lot_size=leg.lot_size,
             freeze_qty_units=cfg.freeze_qty_units,
             tick_size=leg.tick_size,
