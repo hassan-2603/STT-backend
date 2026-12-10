@@ -144,26 +144,22 @@ class MarketDataSourceManager:
             tokens=idx_token_list,
         )
 
-        # 2. Resolve ATM +/- strike_range CE/PE tokens for the selected expiry (0, 1, or 2)
+        # 2. Resolve ATM +/- strike_range CE/PE tokens for ALL 3 upcoming expiries (Expiry 1, 2, 3)
         option_records = []
         for idx, idx_key in index_tokens.items():
             spot_quote = self.zebu.quote_cache.get_by_token(idx_key)
             if spot_quote is None or spot_quote.ltp is None or spot_quote.ltp <= 0:
                 continue
             expiries = await self.zebu.instruments.get_expiries(db, idx, limit=3)
-            target_expiry = (
-                expiries[min(max(0, expiry_index), len(expiries) - 1)]
-                if expiries
-                else None
-            )
-            chain = await self.zebu.instruments.get_option_chain_from_cache(
-                db,
-                underlying=idx,
-                spot_price=spot_quote.ltp,
-                expiry_date=target_expiry,
-                strike_range=strike_range,
-            )
-            option_records.extend(chain)
+            for target_expiry in expiries or [None]:
+                chain = await self.zebu.instruments.get_option_chain_from_cache(
+                    db,
+                    underlying=idx,
+                    spot_price=spot_quote.ltp,
+                    expiry_date=target_expiry,
+                    strike_range=strike_range,
+                )
+                option_records.extend(chain)
 
         if option_records:
             self.zebu.active_option_contracts = list(option_records)
