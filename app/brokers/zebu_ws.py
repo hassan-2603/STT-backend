@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 MAX_SPARKLINE_POINTS = 90
 WS_CHUNK_SIZE = 50
 WS_CHUNK_DELAY_SEC = 0.05
-WS_MAX_SUBSCRIPTIONS = 250
+WS_MAX_SUBSCRIPTIONS = 800
 
 
 def _to_float(val: Any) -> Optional[float]:

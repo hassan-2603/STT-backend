@@ -58,6 +58,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             logger.exception("Failed to restore Zebu MYNT session on startup")
         await source_manager.start(zebu_connected=restored_connected)
+        if restored_connected:
+            try:
+                async with get_session_factory()() as db:
+                    await source_manager.on_zebu_connected(db=db)
+                    await nifty_390_auto_engine.ensure_expiry2_subscribed(db)
+                    await nifty_390_800_engine.ensure_expiry2_subscribed(db)
+            except Exception:
+                logger.exception("Failed to subscribe ATM/Expiry 2 options after startup restore")
         await order_manager.start_target_watcher()
         try:
             async with get_session_factory()() as db:
