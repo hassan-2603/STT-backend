@@ -315,17 +315,21 @@ async def test_carry_forward_expiry_exit_and_double_gap_sell_exit(tmp_path: Path
             leg_ce = await strat.get_or_create_leg(db, "CE")
             assert leg_ce.status == "CLOSED_TODAY"
 
-            # PE enters at 390, next morning opens at ₹80 (> ₹75) -> NEVER exits above ₹75; averages Stage 1 then Stage 2!
+            # PE enters at 390, next morning opens at ₹80 (between ₹75 and ₹85) -> NO exit AND NO averaging until ₹85!
             _set_ltp(broker, "2003", 390.0, 390.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 9, 11, 0, 0))
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 9, 11, 0, 5))
             _set_ltp(broker, "2003", 80.0, 80.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 5), is_market_open_tick=True)
             leg_pe = await strat.get_or_create_leg(db, "PE")
-            assert leg_pe.status == "STAGE_1"
+            assert leg_pe.status == "STAGE_0"  # Holds between 75 and 85 without averaging or exiting
+
+            # Once it comes back to ₹85 -> averages Stage 1 then Stage 2
+            _set_ltp(broker, "2003", 85.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 10))
-            leg_pe = await strat.get_or_create_leg(db, "PE")
-            assert leg_pe.status == "STAGE_2"
+            assert (await strat.get_or_create_leg(db, "PE")).status == "STAGE_1"
+            await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 15))
+            assert (await strat.get_or_create_leg(db, "PE")).status == "STAGE_2"
 
             # Only when price touches <= ₹75 does it exit SL!
             _set_ltp(broker, "2003", 75.0)
@@ -535,9 +539,14 @@ async def test_stage1_gap_down_below_90_and_below_75_exits_without_stage2_buy(tm
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 9, 10, 0, 0))
             assert (await strat.get_or_create_leg(db, "CE")).status == "STAGE_1"
 
-            # Next morning CE opens at ₹82 (> ₹75 and <= ₹95) -> MUST average Stage 2 (exit ONLY at <= ₹75!)
+            # Next morning CE opens at ₹82 (between ₹75 and ₹85) -> NO exit AND NO averaging until ₹85!
             _set_ltp(broker, "2001", 82.0, 82.0)
-            res = await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 5), is_market_open_tick=True)
+            await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 5), is_market_open_tick=True)
+            assert (await strat.get_or_create_leg(db, "CE")).status == "STAGE_1"
+
+            # Once CE reaches ₹85 -> averages Stage 2!
+            _set_ltp(broker, "2001", 85.0)
+            res = await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 10))
             assert res["CE"]["event"] == "STAGE_2_FILLED"
             assert (await strat.get_or_create_leg(db, "CE")).status == "STAGE_2"
 

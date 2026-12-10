@@ -1216,9 +1216,9 @@ class Nifty390800Engine:
             exec_px = open_px if (is_market_open_tick and open_px is not None) else ltp
             stage_qtys = calculate_stage_quantities(leg.base_quantity_locked)
 
-            # First Averaging: within ±buffer (₹185-₹195) OR gap below ₹190 (strictly once)
+            # First Averaging: ₹85.00–₹195.00 (no averaging between ₹75 and ₹85 until it reaches ₹85)
             avg1_triggered = is_within_buy_buffer(ltp, FIRST_AVG_TRIGGER, buy_buffer) or (
-                exec_px < FIRST_AVG_TRIGGER and exec_px > STOP_LOSS_PRICE
+                (SECOND_AVG_TRIGGER - buy_buffer - 1e-9) <= exec_px < FIRST_AVG_TRIGGER
             )
             if not leg.first_avg_done and avg1_triggered:
                 avg1_qty = stage_qtys["average_1"]
@@ -1297,11 +1297,8 @@ class Nifty390800Engine:
                     return {"side": side, "status": leg.status, "event": "AVG_1_FILLED"}
                 return {"side": side, "status": leg.status, "event": "AVG_1_SUBMITTED"}
 
-            # Second Averaging: within ±buffer (₹85-₹95) OR gap below ₹90 (strictly > ₹75 SL, strictly after Avg 1)
-            avg2_triggered = (
-                is_within_buy_buffer(ltp, SECOND_AVG_TRIGGER, buy_buffer)
-                or (exec_px < SECOND_AVG_TRIGGER)
-            ) and ltp > STOP_LOSS_PRICE
+            # Second Averaging: strictly within ±buffer (₹85–₹95); NO averaging between ₹75 and ₹85 until ₹85
+            avg2_triggered = is_within_buy_buffer(ltp, SECOND_AVG_TRIGGER, buy_buffer) and ltp > STOP_LOSS_PRICE
             if leg.first_avg_done and not leg.second_avg_done and avg2_triggered:
                 avg2_qty = stage_qtys["average_2"]
                 avg2_limit_px = compute_buy_limit_in_buffer(

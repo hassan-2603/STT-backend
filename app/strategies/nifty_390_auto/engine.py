@@ -1032,8 +1032,8 @@ class Nifty390AutoEngine:
 
             gap_px = open_px if (is_market_open_tick and open_px is not None) else ltp
 
-            # 5f. Stage 1 Averaging: ANY price strictly above ₹75 up to ₹190 + buffer (₹75.05–₹195.00)
-            stage1_triggered = STOP_LOSS_PRICE < ltp <= (FIRST_AVG_TRIGGER_PRICE + buy_buffer + 1e-9)
+            # 5f. Stage 1 Averaging: ₹85.00–₹195.00 (no averaging between ₹75 and ₹85 until it reaches ₹85)
+            stage1_triggered = (SECOND_AVG_TRIGGER_PRICE - buy_buffer - 1e-9) <= ltp <= (FIRST_AVG_TRIGGER_PRICE + buy_buffer + 1e-9)
             if leg.status == "STAGE_0" and stage1_triggered:
                 if leg.active_target_group_id:
                     cancel_t = await self.executor.cancel_group_orders(
@@ -1106,8 +1106,8 @@ class Nifty390AutoEngine:
                     return {"side": side, "status": leg.status, "event": "STAGE_1_FILLED"}
                 return {"side": side, "status": leg.status, "event": "STAGE_1_SUBMITTED"}
 
-            # 5g. Stage 2 Averaging: strictly above ₹75 up to ₹90 + buffer (₹75.05–₹95.00)
-            stage2_triggered = STOP_LOSS_PRICE < ltp <= (SECOND_AVG_TRIGGER_PRICE + buy_buffer + 1e-9)
+            # 5g. Stage 2 Averaging: strictly within ±₹5 buffer (₹85–₹95); NO averaging between ₹75 and ₹85
+            stage2_triggered = is_within_buy_buffer(ltp, SECOND_AVG_TRIGGER_PRICE, buy_buffer) and ltp > STOP_LOSS_PRICE
             if leg.status == "STAGE_1" and stage2_triggered:
                 if leg.active_target_group_id:
                     cancel_t = await self.executor.cancel_group_orders(
