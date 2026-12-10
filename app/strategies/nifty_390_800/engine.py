@@ -846,8 +846,10 @@ class Nifty390800Engine:
             return {"side": side, "status": leg.status}
 
         # Resume CARRY_FORWARD into its exact preserved stage on next trading day
-        # and re-place expired NSE DAY ₹800 resting target order cleanly
-        if leg.status == "CARRY_FORWARD" and is_market_session(now_ist, self.holidays):
+        # and re-place expired NSE DAY ₹800 resting target order cleanly.
+        # Guard with `not is_scheduled_329_time(now_ist)` so a position carried forward
+        # at 3:29:00 PM does not oscillate back out of CARRY_FORWARD between 3:29 and 3:30 PM.
+        if leg.status == "CARRY_FORWARD" and is_market_session(now_ist, self.holidays) and not is_scheduled_329_time(now_ist):
             resumed = "AVERAGE_2_COMPLETED" if leg.second_avg_done else ("AVERAGE_1_COMPLETED" if leg.first_avg_done else "POSITION_OPEN")
             self._transition(leg, resumed)
             await db.commit()
@@ -1178,9 +1180,14 @@ class Nifty390800Engine:
                 )
 
             # PRIORITY 5: 3:29 PM Profit Exit Rule (Section 9) & Carry-Forward (Section 12)
-            # Profit exit applies ONLY after >= 1 averaging AND strictly when current premium > weighted avg
+            # Strict rule (800 target automation only):
+            # - Applies EVERY trading day at 3:29 PM IST ONLY if averaging occurred (190 or 90)
+            #   AND strictly when live price > weighted average price.
+            # - Sells ALL lots immediately, books profit, and locks side until next trading day.
+            # - NEVER applies to unaveraged trades (they hold/carry forward for ₹800 target).
             if is_scheduled_329_time(now_ist):
-                if leg.first_avg_done and leg.weighted_avg_price is not None and ltp > leg.weighted_avg_price:
+                is_averaged = bool(leg.first_avg_done or leg.second_avg_done)
+                if is_averaged and leg.weighted_avg_price is not None and ltp > leg.weighted_avg_price:
                     return await self._initiate_exit(
                         db,
                         cfg=cfg,
@@ -1194,8 +1201,9 @@ class Nifty390800Engine:
                         allow_same_day_reentry=False,
                     )
                 # Unaveraged or premium <= avg at 3:29 PM (non-expiry day) -> carry forward
-                self._transition(leg, "CARRY_FORWARD")
-                await db.commit()
+                if leg.status != "CARRY_FORWARD":
+                    self._transition(leg, "CARRY_FORWARD")
+                    await db.commit()
                 return {"side": side, "status": leg.status, "event": "CARRY_FORWARD"}
 
             # PRIORITY 6: Averaging Conditions (Section 7 — blocked if quote stale)
