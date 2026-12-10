@@ -8,7 +8,7 @@ import time
 from typing import Any, Optional
 import uuid
 
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.brokers.zebu_auth import IST
@@ -1217,6 +1217,24 @@ class OrderManager:
         if computed_pct is None and entry_price and entry_price > 0 and exit_price is not None:
             computed_pct = round(((exit_price - entry_price) / entry_price) * 100.0, 2)
 
+        if trade_uid.startswith("LIVE:") and mode.upper() == "LIVE" and trading_symbol:
+            auto_res = await db.execute(
+                select(TradeHistoryRecord)
+                .where(
+                    TradeHistoryRecord.trade_date == trade_date,
+                    TradeHistoryRecord.mode == "LIVE",
+                    TradeHistoryRecord.trading_symbol == trading_symbol,
+                    or_(
+                        TradeHistoryRecord.trade_uid.like("AUTO40-%"),
+                        TradeHistoryRecord.trade_uid.like("AUTO800-%"),
+                    ),
+                )
+                .limit(1)
+            )
+            existing_auto = auto_res.scalar_one_or_none()
+            if existing_auto is not None:
+                return existing_auto
+
         res = await db.execute(
             select(TradeHistoryRecord).where(TradeHistoryRecord.trade_uid == trade_uid).limit(1)
         )
@@ -1253,6 +1271,34 @@ class OrderManager:
             await db.commit()
         return rec
 
+    @staticmethod
+    def _dedupe_automated_live_rows(rows: list[TradeHistoryRecord]) -> list[TradeHistoryRecord]:
+        """
+        When the main website Zebu account is also used by an automation engine
+        (NIFTY 390 40% or ₹800), Zebu PositionBook can sync a `LIVE:...` row for
+        the same symbol/date that the automation already recorded under
+        `AUTO40-...` / `AUTO800-...`. Keep ONLY the automation row so each trade
+        is counted strictly once in the Trade Calendar.
+        """
+        auto_keys = {
+            (r.trade_date, (r.trading_symbol or "").strip().upper())
+            for r in rows
+            if (r.mode or "").upper() == "LIVE"
+            and (r.trade_uid or "").startswith(("AUTO40-", "AUTO800-"))
+            and (r.trading_symbol or "").strip()
+        }
+        if not auto_keys:
+            return rows
+        return [
+            r
+            for r in rows
+            if not (
+                (r.mode or "").upper() == "LIVE"
+                and (r.trade_uid or "").startswith("LIVE:")
+                and (r.trade_date, (r.trading_symbol or "").strip().upper()) in auto_keys
+            )
+        ]
+
     async def get_trade_calendar_month(
         self,
         db: AsyncSession,
@@ -1272,7 +1318,7 @@ class OrderManager:
             )
             .order_by(TradeHistoryRecord.trade_date, TradeHistoryRecord.closed_at)
         )
-        rows = list(res.scalars().all())
+        rows = self._dedupe_automated_live_rows(list(res.scalars().all()))
 
         by_day: dict[str, dict[str, Any]] = {}
         month_pnl = 0.0
@@ -1310,7 +1356,7 @@ class OrderManager:
             .where(TradeHistoryRecord.trade_date == target_date)
             .order_by(desc(TradeHistoryRecord.closed_at))
         )
-        rows = list(res.scalars().all())
+        rows = self._dedupe_automated_live_rows(list(res.scalars().all()))
         net_pnl = round(sum(float(r.realized_pnl or 0.0) for r in rows), 2)
         wins = sum(1 for r in rows if float(r.realized_pnl or 0.0) >= 0)
         losses = len(rows) - wins

@@ -23,7 +23,7 @@ import logging
 from typing import Any, Optional
 import uuid
 
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.brokers.zebu_auth import IST, ZebuAuthService, ZebuSession, mask_user_id
@@ -1723,6 +1723,15 @@ class Nifty390800Engine:
                 closed_at=now_ist.astimezone(timezone.utc),
             )
         )
+        if cfg.execution_mode == "LIVE" and leg.trading_symbol:
+            await db.execute(
+                delete(TradeHistoryRecord).where(
+                    TradeHistoryRecord.trade_date == now_ist.date(),
+                    TradeHistoryRecord.mode == "LIVE",
+                    TradeHistoryRecord.trading_symbol == leg.trading_symbol,
+                    TradeHistoryRecord.trade_uid.like("LIVE:%"),
+                )
+            )
         db.add(
             TradeHistoryRecord(
                 trade_uid=f"AUTO800-{cfg.execution_mode}-{leg.side}-{uuid.uuid4().hex[:10].upper()}",
