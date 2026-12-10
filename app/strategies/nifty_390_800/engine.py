@@ -559,7 +559,7 @@ class Nifty390800Engine:
             contracts = [c for c in contracts if c.strike is not None and abs(float(c.strike) - spot) <= 1000.0]
         tokens = to_subscription_tokens(contracts)
         if tokens:
-            await self.broker.ws_client.subscribe_tokens(tokens)
+            await self.broker.ws_client.subscribe(tokens)
         return len(tokens)
 
     # ------------------------------------------------------------------
