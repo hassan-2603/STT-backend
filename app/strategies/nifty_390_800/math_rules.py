@@ -99,13 +99,12 @@ def compute_buy_limit_in_buffer(
     tick_size: float = 0.05,
 ) -> float:
     """
-    Compute BUY LIMIT price within the permitted ±buffer window:
-    - Never exceeds the upper boundary (trigger_price + buffer).
-    - Uses current LTP when inside [trigger - buffer, trigger + buffer], floored to tick.
+    Compute a marketable BUY LIMIT price capped at the upper boundary of the permitted ±buffer window
+    (e.g. ₹395.00, ₹195.00, ₹95.00) so NSE fills immediately at best Ask while NEVER paying above
+    the upper buffer boundary.
     """
     upper_bound = trigger_price + max(0.0, float(buffer))
-    capped = min(ltp, upper_bound)
-    return floor_to_tick(capped, tick_size)
+    return floor_to_tick(upper_bound, tick_size)
 
 
 def validate_transition(current_state: str, next_state: str) -> None:

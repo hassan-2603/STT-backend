@@ -248,7 +248,14 @@ class Auto390OrderExecutor:
                     if should_fill:
                         rec.filled_qty = rec.intended_qty
                         rec.remaining_qty = 0
-                        rec.avg_fill_price = rec.limit_price if rec.order_type == "LMT" else current_ltp
+                        if rec.order_type == "LMT":
+                            rec.avg_fill_price = (
+                                min(current_ltp, rec.limit_price)
+                                if rec.trantype == "B"
+                                else max(current_ltp, rec.limit_price)
+                            )
+                        else:
+                            rec.avg_fill_price = current_ltp
                         rec.status = "COMPLETE"
                         rec.updated_at = datetime.now(timezone.utc)
                 continue

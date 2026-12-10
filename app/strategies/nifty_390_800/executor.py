@@ -235,7 +235,14 @@ class N390800OrderExecutor:
                     if can_fill:
                         rec.filled_qty = rec.requested_qty
                         rec.remaining_qty = 0
-                        rec.avg_fill_price = rec.requested_price if rec.order_type == "LMT" else current_ltp
+                        if rec.order_type == "LMT":
+                            rec.avg_fill_price = (
+                                min(current_ltp, rec.requested_price)
+                                if rec.trantype == "B"
+                                else max(current_ltp, rec.requested_price)
+                            )
+                        else:
+                            rec.avg_fill_price = current_ltp
                         rec.status = "COMPLETE"
                         rec.executed_at = datetime.now(timezone.utc)
                         rec.updated_at = datetime.now(timezone.utc)

@@ -554,7 +554,7 @@ async def test_live_partial_fill_timeout_and_reconciliation_mismatch(tmp_path: P
                 leg = await strat.get_or_create_leg(db, "CE")
                 assert leg.status == "ENTRY_ORDER_PENDING"
                 assert placed[0]["prctyp"] == "LMT"
-                assert placed[0]["prc"] == "390.00"
+                assert placed[0]["prc"] == "395.00"
 
                 # Tick 2: broker reports partial fill (30/65) -> ENTRY_PARTIALLY_FILLED
                 await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 9, 31), ignore_staleness=True)
