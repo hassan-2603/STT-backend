@@ -865,9 +865,9 @@ class Nifty390800Engine:
                 open_px = float(q.open) if (q.open is not None and q.open > 0) else None
                 leg.last_ltp = ltp
                 leg.last_tick_at = now_utc
-                if not ignore_staleness and q.updated_at is not None:
-                    age = abs((datetime.now(timezone.utc) - q.updated_at).total_seconds())
-                    if age > cfg.stale_quote_seconds:
+                if not ignore_staleness:
+                    age = self._quote_age_seconds(q)
+                    if age is not None and age > cfg.stale_quote_seconds:
                         quote_stale = True
 
         # Helper to check website BUY buffer validity window (default 60s)
@@ -1395,9 +1395,10 @@ class Nifty390800Engine:
                     continue
                 if not ignore_staleness:
                     q = self.broker.quote_cache.get(c.exchange, c.token)
-                    if q is None or q.updated_at is None:
+                    if q is None:
                         continue
-                    if abs((datetime.now(timezone.utc) - q.updated_at).total_seconds()) > cfg.stale_quote_seconds:
+                    age = self._quote_age_seconds(q)
+                    if age is not None and age > cfg.stale_quote_seconds:
                         continue
                 in_buffer.append(c)
             chosen = select_simultaneous_390_strike(in_buffer)
@@ -1759,6 +1760,25 @@ class Nifty390800Engine:
         if not allow_same_day_reentry:
             leg.locked_until_next_day = now_ist.date()
         await db.commit()
+
+    @staticmethod
+    def _quote_age_seconds(q: Any) -> Optional[float]:
+        raw = getattr(q, "updated_at", None)
+        if isinstance(raw, datetime):
+            dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+            return abs((datetime.now(timezone.utc) - dt).total_seconds())
+        if isinstance(raw, str) and raw.strip():
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return abs((datetime.now(timezone.utc) - dt).total_seconds())
+            except ValueError:
+                pass
+        age_ms = getattr(q, "last_tick_age_ms", None)
+        if isinstance(age_ms, (int, float)):
+            return max(0.0, float(age_ms) / 1000.0)
+        return None
 
     @staticmethod
     def _reset_leg(leg: N390800LegStateRecord, *, next_state: str = "WAITING_FOR_ENTRY") -> None:
