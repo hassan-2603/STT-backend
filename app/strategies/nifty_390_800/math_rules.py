@@ -296,9 +296,22 @@ def is_scheduled_329_time(now_ist: datetime) -> bool:
     return now_ist.time() >= SCHEDULED_EXIT_IST
 
 
-def is_expiry_day_exit(now_ist: datetime, expiry_date: Optional[date]) -> bool:
-    if expiry_date is None or now_ist.date() < expiry_date:
-        return False
-    if now_ist.date() > expiry_date:
+def is_expiry_day_exit(
+    now_ist: datetime,
+    expiry_date: Optional[date],
+    nearest_expiry: Optional[date] = None,
+) -> bool:
+    """
+    Force square-off at >= 15:29:00 IST on:
+    1) Current 1st upcoming NIFTY weekly expiry (`nearest_expiry`), so the 2nd-expiry
+       position is closed before it becomes 1st expiry the next trading day; OR
+    2) The contract's own `expiry_date` (fallback safety).
+    """
+    today = now_ist.date()
+    if expiry_date is not None and today > expiry_date:
         return True
-    return now_ist.time() >= SCHEDULED_EXIT_IST
+    if nearest_expiry is not None and today == nearest_expiry and now_ist.time() >= SCHEDULED_EXIT_IST:
+        return True
+    if expiry_date is not None and today == expiry_date and now_ist.time() >= SCHEDULED_EXIT_IST:
+        return True
+    return False

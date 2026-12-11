@@ -717,6 +717,23 @@ class Nifty390800Engine:
     # Expiry 2 Candidate Resolution (NIFTY ONLY)
     # ------------------------------------------------------------------
 
+    async def _get_first_upcoming_expiry(self, db: AsyncSession, *, today: date) -> Optional[date]:
+        """Return the nearest (1st upcoming) valid NIFTY weekly expiry >= today."""
+        exp_rows = (
+            await db.execute(
+                select(InstrumentRecord.expiry_date)
+                .where(
+                    InstrumentRecord.underlying == ALLOWED_UNDERLYING,
+                    InstrumentRecord.option_type.in_(("CE", "PE")),
+                    InstrumentRecord.expiry_date.is_not(None),
+                    InstrumentRecord.expiry_date >= today,
+                )
+                .distinct()
+            )
+        ).scalars().all()
+        valid = sorted({d for d in exp_rows if d is not None and d >= today})
+        return valid[0] if valid else None
+
     async def get_expiry2_candidates(
         self,
         db: AsyncSession,
@@ -1164,8 +1181,11 @@ class Nifty390800Engine:
                     allow_same_day_reentry=unaveraged,
                 )
 
-            # PRIORITY 4: Expiry-Day 3:29 PM Mandatory Liquidation (Section 11)
-            if is_expiry_day_exit(now_ist, leg.expiry_date):
+            # PRIORITY 4: Expiry-Day 3:29 PM Mandatory Liquidation (Expiry 1 rollover or contract expiry)
+            nearest_expiry: Optional[date] = None
+            if is_scheduled_329_time(now_ist):
+                nearest_expiry = await self._get_first_upcoming_expiry(db, today=today)
+            if is_expiry_day_exit(now_ist, leg.expiry_date, nearest_expiry=nearest_expiry):
                 return await self._initiate_exit(
                     db,
                     cfg=cfg,

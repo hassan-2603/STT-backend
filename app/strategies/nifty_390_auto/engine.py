@@ -36,6 +36,7 @@ from app.brokers.zebu_instruments import to_subscription_tokens
 from app.services.config_service import get_or_create_scanner_config
 from app.services.order_manager import SebiOrderRateLimiter
 from app.strategies.nifty_390_auto.math_rules import (
+    EXPIRY_EXIT_TIME,
     FIRST_AVG_TRIGGER_PRICE,
     INITIAL_ENTRY_PRICE,
     SECOND_AVG_TRIGGER_PRICE,
@@ -117,6 +118,23 @@ class Nifty390AutoEngine:
             asyncio.get_running_loop().create_task(_run_tick(), name=f"auto390-tick-{token}")
         except RuntimeError:
             self._tick_scheduled = False
+
+    async def _get_first_upcoming_expiry(self, db: AsyncSession, *, today: date) -> Optional[date]:
+        """Return the nearest (1st upcoming) valid NIFTY weekly expiry >= today."""
+        exp_rows = (
+            await db.execute(
+                select(InstrumentRecord.expiry_date)
+                .where(
+                    InstrumentRecord.underlying == UNDERLYING_SYMBOL,
+                    InstrumentRecord.option_type.in_(("CE", "PE")),
+                    InstrumentRecord.expiry_date.is_not(None),
+                    InstrumentRecord.expiry_date >= today,
+                )
+                .distinct()
+            )
+        ).scalars().all()
+        valid = sorted({d for d in exp_rows if d is not None and d >= today})
+        return valid[0] if valid else None
 
     async def ensure_expiry2_subscribed(self, db: AsyncSession) -> int:
         """
@@ -963,8 +981,11 @@ class Nifty390AutoEngine:
             if not is_averaging_or_exit_allowed_time(now_ist):
                 return {"side": side, "status": leg.status, "note": "Carry-forward / market closed"}
 
-            # 5a. Check Expiry-Day 3:29 PM mandatory exit first (Part 10)
-            if is_expiry_exit_time(now_ist, leg.expiry_date):
+            # 5a. Check Expiry-Day 3:29 PM mandatory exit first (Expiry 1 rollover or contract expiry)
+            nearest_expiry: Optional[date] = None
+            if now_ist.time() >= EXPIRY_EXIT_TIME:
+                nearest_expiry = await self._get_first_upcoming_expiry(db, today=today)
+            if is_expiry_exit_time(now_ist, leg.expiry_date, nearest_expiry=nearest_expiry):
                 return await self._trigger_immediate_exit(
                     db,
                     cfg=cfg,
