@@ -1181,11 +1181,8 @@ class Nifty390800Engine:
                     allow_same_day_reentry=unaveraged,
                 )
 
-            # PRIORITY 4: Expiry-Day 3:29 PM Mandatory Liquidation (Expiry 1 rollover or contract expiry)
-            nearest_expiry: Optional[date] = None
-            if is_scheduled_329_time(now_ist):
-                nearest_expiry = await self._get_first_upcoming_expiry(db, today=today)
-            if is_expiry_day_exit(now_ist, leg.expiry_date, nearest_expiry=nearest_expiry):
+            # PRIORITY 4: Expiry-Day 3:29 PM Mandatory Liquidation (contract's own expiry date)
+            if is_expiry_day_exit(now_ist, leg.expiry_date):
                 return await self._initiate_exit(
                     db,
                     cfg=cfg,

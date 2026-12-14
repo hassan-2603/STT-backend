@@ -709,8 +709,8 @@ async def test_old_target_cancelled_on_averaging_and_new_target_triggers_immedia
             _set_ltp(broker, "2001", 311.65)
             res = await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 9, 10, 0, 12))
             assert res["CE"]["event"] == "TARGET_HIT"
-            # Exited after Stage 1 averaging -> locked for rest of day!
-            assert (await strat.get_or_create_leg(db, "CE")).status == "CLOSED_TODAY"
+            # Exited after Stage 1 averaging on a non-expiry day -> resumes SEARCHING for a new trade!
+            assert (await strat.get_or_create_leg(db, "CE")).status == "SEARCHING"
     finally:
         await engine.dispose()
 
@@ -804,7 +804,7 @@ async def test_partial_avg_2_limit_plus_3_mkt_recalculates_exact_dynamic_40pct_t
                 _set_ltp(broker, "2001", 314.45)
                 await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 8, 11, 0))
                 leg = await strat.get_or_create_leg(db, "CE")
-                assert leg.status == "CLOSED_TODAY"
+                assert leg.status == "SEARCHING"
                 assert leg.total_qty_units == 0
     finally:
         await engine.dispose()

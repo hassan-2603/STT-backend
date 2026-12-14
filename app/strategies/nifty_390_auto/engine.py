@@ -897,7 +897,7 @@ class Nifty390AutoEngine:
             if summary.status == "COMPLETE" and summary.filled_qty > 0:
                 exit_px = summary.avg_fill_price or (ltp or leg.avg_price or 0.0)
                 reason = leg.reconciliation_note or "Exit"
-                allow_reentry = reason.startswith("Target hit (Stage 0)")
+                allow_reentry = reason.startswith("Target hit") and self._can_reenter_after_target(leg, now_ist)
                 await self._record_trade_closure(
                     db,
                     cfg=cfg,
@@ -981,11 +981,8 @@ class Nifty390AutoEngine:
             if not is_averaging_or_exit_allowed_time(now_ist):
                 return {"side": side, "status": leg.status, "note": "Carry-forward / market closed"}
 
-            # 5a. Check Expiry-Day 3:29 PM mandatory exit first (Expiry 1 rollover or contract expiry)
-            nearest_expiry: Optional[date] = None
-            if now_ist.time() >= EXPIRY_EXIT_TIME:
-                nearest_expiry = await self._get_first_upcoming_expiry(db, today=today)
-            if is_expiry_exit_time(now_ist, leg.expiry_date, nearest_expiry=nearest_expiry):
+            # 5a. Check Expiry-Day 3:29 PM mandatory exit first (contract's own expiry date)
+            if is_expiry_exit_time(now_ist, leg.expiry_date):
                 return await self._trigger_immediate_exit(
                     db,
                     cfg=cfg,
@@ -1008,7 +1005,7 @@ class Nifty390AutoEngine:
                 )
                 if t_sum.status == "COMPLETE" and t_sum.filled_qty > 0:
                     exit_px = t_sum.avg_fill_price or (leg.executable_target or ltp or 0.0)
-                    allow_reentry = leg.averaging_stage == 0  # Case A: same-day re-entry ONLY if unaveraged
+                    allow_reentry = self._can_reenter_after_target(leg, now_ist)
                     await self._record_trade_closure(
                         db,
                         cfg=cfg,
@@ -1025,7 +1022,7 @@ class Nifty390AutoEngine:
 
             # If live tick >= executable_target and resting limit order didn't fill yet, initiate immediate exit
             if leg.executable_target is not None and ltp >= leg.executable_target:
-                allow_reentry = leg.averaging_stage == 0
+                allow_reentry = self._can_reenter_after_target(leg, now_ist)
                 return await self._trigger_immediate_exit(
                     db,
                     cfg=cfg,
@@ -1072,7 +1069,7 @@ class Nifty390AutoEngine:
                             exit_price=cancel_t.avg_fill_price or (leg.executable_target or ltp),
                             exit_reason="Target hit (Stage 0)",
                             now_ist=now_ist,
-                            allow_same_day_reentry=True,
+                            allow_same_day_reentry=self._can_reenter_after_target(leg, now_ist),
                         )
                         return {"side": side, "status": leg.status, "event": "TARGET_HIT_DURING_CANCEL"}
 
@@ -1146,7 +1143,7 @@ class Nifty390AutoEngine:
                             exit_price=cancel_t.avg_fill_price or (leg.executable_target or ltp),
                             exit_reason="Target hit (Stage 1)",
                             now_ist=now_ist,
-                            allow_same_day_reentry=False,
+                            allow_same_day_reentry=self._can_reenter_after_target(leg, now_ist),
                         )
                         return {"side": side, "status": leg.status, "event": "TARGET_HIT_DURING_CANCEL"}
 
@@ -1444,6 +1441,11 @@ class Nifty390AutoEngine:
             leg.status = "CLOSED_TODAY"
             leg.locked_until_next_day = now_ist.date()
         await db.commit()
+
+    @staticmethod
+    def _can_reenter_after_target(leg: Auto390LegStateRecord, now_ist: datetime) -> bool:
+        """Allow same-day re-entry after any +40% target hit (with or without averaging), except on the expiry date."""
+        return leg.expiry_date is None or now_ist.date() < leg.expiry_date
 
     @staticmethod
     def _reset_leg_to_searching(leg: Auto390LegStateRecord) -> None:
