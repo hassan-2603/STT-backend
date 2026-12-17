@@ -266,13 +266,13 @@ async def test_stage1_stage2_stop_loss_and_independent_ce_pe(tmp_path: Path) -> 
             assert leg_ce.executable_target == 161.10
             assert leg_ce.stop_loss_active is True
 
-            # CE hits SL at 75 -> closes all 3100 lots, locks CE for rest of day; PE stays untouched!
+            # CE hits SL at 75 -> closes all 3100 lots and returns to SEARCHING on non-expiry day; PE stays untouched!
             _set_ltp(broker, "2001", 75.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 9, 15, 24, 0))
             leg_ce = await strat.get_or_create_leg(db, "CE")
             leg_pe = await strat.get_or_create_leg(db, "PE")
-            assert leg_ce.status == "CLOSED_TODAY"
-            assert leg_ce.locked_until_next_day == date(2026, 12, 9)
+            assert leg_ce.status == "SEARCHING"
+            assert leg_ce.locked_until_next_day is None
             assert leg_pe.status == "STAGE_0" and leg_pe.total_lots == 100
 
             # Next trading day: CE unlocks to SEARCHING, PE carries forward untouched!
@@ -331,11 +331,11 @@ async def test_carry_forward_expiry_exit_and_double_gap_sell_exit(tmp_path: Path
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 15))
             assert (await strat.get_or_create_leg(db, "PE")).status == "STAGE_2"
 
-            # Only when price touches <= ₹75 does it exit SL!
+            # Only when price touches <= ₹75 does it exit SL (resumes SEARCHING on non-expiry day)
             _set_ltp(broker, "2003", 75.0)
             await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 16, 0))
             leg_pe = await strat.get_or_create_leg(db, "PE")
-            assert leg_pe.status == "CLOSED_TODAY"
+            assert leg_pe.status == "SEARCHING"
 
             hist = (await db.execute(select(Auto390TradeHistoryRecord))).scalars().all()
             reasons = [h.exit_reason for h in hist]
@@ -572,7 +572,7 @@ async def test_stage1_gap_down_below_90_and_below_75_exits_without_stage2_buy(tm
             _set_ltp(broker, "2003", 70.0, 70.0)
             res_pe = await strat.evaluate_cycle(db, now_ist=_ist(2026, 12, 10, 9, 15, 5), is_market_open_tick=True)
             assert res_pe["PE"]["event"] == "SL_EXIT"
-            assert (await strat.get_or_create_leg(db, "PE")).status == "CLOSED_TODAY"
+            assert (await strat.get_or_create_leg(db, "PE")).status == "SEARCHING"
 
             avg2_pe = (
                 await db.execute(

@@ -897,7 +897,9 @@ class Nifty390AutoEngine:
             if summary.status == "COMPLETE" and summary.filled_qty > 0:
                 exit_px = summary.avg_fill_price or (ltp or leg.avg_price or 0.0)
                 reason = leg.reconciliation_note or "Exit"
-                allow_reentry = reason.startswith("Target hit") and self._can_reenter_after_target(leg, now_ist)
+                allow_reentry = (
+                    reason.startswith("Target hit") or reason.startswith("Stop-loss hit")
+                ) and self._can_reenter_after_target(leg, now_ist)
                 await self._record_trade_closure(
                     db,
                     cfg=cfg,
@@ -1046,6 +1048,7 @@ class Nifty390AutoEngine:
                     purpose="SL_EXIT",
                     reason="Stop-loss hit (<= ₹75)" if ltp >= STOP_LOSS_PRICE else f"Stop-loss hit (<= ₹75 @ ₹{ltp:.2f})",
                     current_ltp=ltp,
+                    allow_same_day_reentry=self._can_reenter_after_target(leg, now_ist),
                 )
 
             gap_px = open_px if (is_market_open_tick and open_px is not None) else ltp
